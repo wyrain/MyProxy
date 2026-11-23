@@ -52,7 +52,7 @@ WEB_CONF = Path("/etc/nginx/conf.d") / (NAME + ".conf")
 SYSTEMD = Path("/etc/systemd/system")
 BBR_CONF = Path("/etc/sysctl.d/90-sing-box-reality-bbr.conf")
 BBR_MODULES = Path("/etc/modules-load.d") / (NAME + ".conf")
-MARKER = "Field Notes"
+MARKER = "OPEN COUNTRY"
 
 
 class Error(Exception):
@@ -94,6 +94,32 @@ def write_file(path, data, mode=0o600, gid=0):
 
 def write_json(path, value, mode=0o600, gid=0):
     write_file(path, json.dumps(value, indent=2) + "\n", mode, gid)
+
+
+def replace_directory(source, target, public=False):
+    with tempfile.TemporaryDirectory(prefix="site-", dir=target.parent) as staging:
+        staged = Path(staging) / "new"
+        previous = Path(staging) / "previous"
+        shutil.copytree(source, staged)
+        if public:
+            staged.chmod(0o755)
+            for item in staged.rglob("*"):
+                item.chmod(0o755 if item.is_dir() else 0o644)
+        try:
+            if target.exists():
+                target.replace(previous)
+            staged.replace(target)
+        except BaseException:
+            if previous.exists() and not target.exists():
+                previous.replace(target)
+            raise
+
+
+def remove_managed_path(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
 
 
 def get_state():
@@ -139,9 +165,14 @@ def deployment(files, units):
     saved_services = [(unit, is_active(unit), is_enabled(unit)) for unit in units]
     with tempfile.TemporaryDirectory(prefix="restore-", dir=DATA) as staging:
         for index, path in enumerate(files):
+            if path.is_symlink():
+                raise Error(f"部署路径不能是符号链接。{path}")
             if path.exists():
                 backup = Path(staging) / str(index)
-                shutil.copy2(path, backup)
+                if path.is_dir():
+                    shutil.copytree(path, backup)
+                else:
+                    shutil.copy2(path, backup)
                 saved_files[path] = (backup, path.stat())
             else:
                 saved_files[path] = None
@@ -158,10 +189,13 @@ def deployment(files, units):
             for path, saved in saved_files.items():
                 try:
                     if saved is None:
-                        path.unlink(missing_ok=True)
+                        remove_managed_path(path)
                     else:
                         backup, stat = saved
-                        write_file(path, backup.read_bytes(), stat.st_mode & 0o777, stat.st_gid)
+                        if backup.is_dir():
+                            replace_directory(backup, path)
+                        else:
+                            write_file(path, backup.read_bytes(), stat.st_mode & 0o777, stat.st_gid)
                 except OSError:
                     failed.append(str(path))
             try:
@@ -271,8 +305,7 @@ def install_runtime(source, staging):
         write_file(ACME, (staging / "acme.sh").read_bytes(), 0o755)
     write_file(APP / "manage.py", Path(__file__).read_bytes(), 0o644)
     write_file(ENTRY, f'#!/bin/sh\nexec /usr/bin/python3 "{APP}/manage.py" "$@"\n', 0o755)
-    for name in ("index.html", "film.mp4"):
-        write_file(WEB / "site" / name, (source / "site" / name).read_bytes(), 0o644)
+    replace_directory(source / "site", WEB / "site", public=True)
 
 
 def create_vless_identity():
@@ -536,7 +569,7 @@ def check_site(state):
     if MARKER not in output:
         raise Error("通过 VLESS 入口打开的 HTTPS 页面不是部署的视频站。")
     result = curl_local(
-        domain, port, "/film.mp4", "--noproxy", "*", "--tlsv1.3", "--http2",
+        domain, port, "/media/coast.mp4", "--noproxy", "*", "--tlsv1.3", "--http2",
         "--range", "0-1023", "--output", os.devnull, "--write-out", "%{http_code} %{http_version}"
     )
     if result != "206 2":
@@ -707,7 +740,7 @@ def setup_dirs():
 def managed_files():
     return [
         CONFIG, WEB_CONF, CORE, ACME, APP / "manage.py", ENTRY,
-        WEB / "site" / "index.html", WEB / "site" / "film.mp4",
+        WEB / "site",
         SYSTEMD / SERVICE, SYSTEMD / RENEW_SERVICE, SYSTEMD / TIMER, STATE,
     ]
 
@@ -887,7 +920,7 @@ def uninstall():
             WEB_CONF.unlink(missing_ok=True)
             reload_web()
             for path in files:
-                path.unlink(missing_ok=True)
+                remove_managed_path(path)
             systemctl("daemon-reload")
     print("已卸载节点。系统软件包、证书和 VPS 的 BBR 设置已保留。")
     return True

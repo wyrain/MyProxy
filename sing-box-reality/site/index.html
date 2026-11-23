@@ -3,49 +3,165 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>沿着山脊 · Field Notes</title>
-  <style>
-    :root {
-      color: #f4ecdf;
-      background: #17201e;
-      font: 16px/1.65 system-ui, sans-serif;
-    }
-    body { margin: 0; }
-    main { max-width: 920px; margin: 0 auto; padding: clamp(28px, 6vw, 70px) 20px; }
-    header { margin-bottom: 24px; }
-    header p { margin: 0; color: #cbb49b; }
-    h1 {
-      margin: 5px 0 0;
-      font: 500 clamp(2.35rem, 8vw, 4.75rem)/1.18 Georgia, "Songti SC", serif;
-      letter-spacing: .04em;
-    }
-    video {
-      display: block;
-      box-sizing: border-box;
-      width: 100%;
-      aspect-ratio: 16 / 9;
-      border: 1px solid #4a5147;
-      border-radius: 8px;
-      background: #222c2b;
-    }
-    figure { margin: 0; }
-    figcaption { margin-top: 12px; color: #cec6b6; }
-  </style>
+  <meta name="description" content="旷野片库收录北美西部的自然短片，从太平洋海岸到内陆荒漠。">
+  <meta name="theme-color" content="#191c18">
+  <title>旷野片库 · Open Country</title>
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
 </head>
 <body>
+  <a class="skip" href="#catalog">跳到影片目录</a>
+  <header class="masthead" id="top">
+    <div class="wrap masthead-inner">
+      <a class="wordmark" href="#top" aria-label="旷野片库首页">
+        <i class="brand-mark" aria-hidden="true"></i>
+        <span><strong>旷野片库</strong><small>OPEN COUNTRY</small></span>
+      </a>
+      <nav aria-label="主导航">
+        <a href="#featured">本期放映</a>
+        <a href="#catalog">影片目录</a>
+        <a class="source-nav" href="#sources">素材来源</a>
+      </nav>
+    </div>
+  </header>
+
   <main>
-    <header>
-      <p>Field Notes</p>
-      <h1>沿着山脊</h1>
-    </header>
-    <figure>
-      <video controls playsinline preload="metadata" aria-label="沿着山脊，八秒动画">
-        <source src="film.mp4" type="video/mp4">
-        <a href="film.mp4">下载 MP4 视频</a>
-      </video>
-      <figcaption>山脊上的光线缓慢移动。原创无声短片，8 秒。</figcaption>
-    </figure>
+    <section class="hero" id="featured" aria-labelledby="feature-title">
+      <img class="hero-image" src="media/coast-hero.webp" width="1600" height="900" alt="" fetchpriority="high">
+      <div class="wrap hero-inner">
+        <div class="hero-copy">
+          <p class="hero-label">本期放映 <span></span> 加利福尼亚海岸</p>
+          <h1 id="feature-title">潮线以西</h1>
+          <p class="hero-summary">沿太平洋岸飞行，从岬角外翻白的浪，到克拉马斯河口缓缓升起的雾。</p>
+          <a class="watch" href="media/coast.mp4" data-play="coast"><i class="play" aria-hidden="true"></i> 播放短片</a>
+        </div>
+        <p class="hero-caption">California Coast <span>沿岸影像 / USGS · NPS</span></p>
+      </div>
+    </section>
+
+    <section class="wrap catalog" id="catalog" aria-labelledby="catalog-title">
+      <div class="section-head">
+        <div>
+          <h2 id="catalog-title">影片目录</h2>
+          <p>北美西部的自然影像</p>
+        </div>
+        <div class="filters" role="group" aria-label="按题材筛选" hidden>
+          <button type="button" data-filter="all" aria-pressed="true">全部</button>
+          <button type="button" data-filter="coast" aria-pressed="false">海岸</button>
+          <button type="button" data-filter="forest" aria-pressed="false">森林</button>
+          <button type="button" data-filter="land" aria-pressed="false">地貌</button>
+          <button type="button" data-filter="wildlife" aria-pressed="false">野生动物</button>
+        </div>
+      </div>
+      <p class="sr-only" id="results" aria-live="polite"></p>
+      <div class="film-grid">
+        <article class="film" id="coast" data-category="coast" data-place="加利福尼亚海岸"
+                 data-note="海岸测绘航拍记录了岩岸与海湾。影片后半段来到克拉马斯河口，看薄雾漫过临海的山坡。"
+                 data-credit="USGS / Peter Pearsall" data-source="https://www.usgs.gov/media/videos/california-coastal-surveys-b-roll-aerial-footage"
+                 data-secondary="https://www.nps.gov/media/video/view.htm?id=E15AC08A-A4B0-C708-82080C9ACDE99606">
+          <a href="media/coast.mp4" data-play="coast">
+            <div class="frame"><img src="media/coast.webp" width="768" height="432" alt="浪花冲刷加利福尼亚岩岸的航拍画面"><i class="play" aria-hidden="true"></i><span class="duration" data-duration>00:45</span></div>
+            <div class="film-text"><p>海岸 · 加利福尼亚</p><h3>潮线以西</h3></div>
+          </a>
+        </article>
+        <article class="film" id="redwoods" data-category="forest" data-place="红杉国家和州立公园"
+                 data-note="雾从树冠间穿过，老龄红杉的树干渐渐显露出来。镜头从远处的林冠落到林间步道。"
+                 data-credit="美国国家公园管理局（NPS）· 红杉国家和州立公园"
+                 data-source="https://www.nps.gov/redw/learn/photosmultimedia/broll.htm">
+          <a href="media/redwoods.mp4" data-play="redwoods">
+            <div class="frame"><img src="media/redwoods.webp" width="768" height="432" alt="从林地仰望高耸的红杉树冠"><i class="play" aria-hidden="true"></i><span class="duration" data-duration>01:06</span></div>
+            <div class="film-text"><p>森林 · 红杉公园</p><h3>红杉起雾时</h3></div>
+          </a>
+        </article>
+        <article class="film" id="valley" data-category="land" data-place="优胜美地国家公园"
+                 data-note="从谷底看向高处的花岗岩。在同一片山谷里，瀑布、岩壁和松林随着观察位置的改变慢慢展开。"
+                 data-credit="美国国家公园管理局（NPS）· 优胜美地国家公园"
+                 data-source="https://www.nps.gov/media/video/view.htm?id=A45A7B7C-295C-4718-B5FA-FE30882C291F">
+          <a href="media/valley.mp4" data-play="valley">
+            <div class="frame"><img src="media/valley.webp" width="768" height="432" alt="优胜美地山谷中的花岗岩和瀑布"><i class="play" aria-hidden="true"></i><span class="duration" data-duration>01:47</span></div>
+            <div class="film-text"><p>地貌 · 优胜美地</p><h3>谷地与花岗岩</h3></div>
+          </a>
+        </article>
+        <article class="film" id="elk" data-category="wildlife" data-place="红杉国家和州立公园"
+                 data-note="一群罗斯福马鹿在海边的草地上移动。潮湿的雾气隔开了远处的海和近处的鹿群。"
+                 data-credit="美国国家公园管理局（NPS）· 红杉国家和州立公园"
+                 data-source="https://www.nps.gov/media/video/view.htm?id=4634070E-F68D-4F74-E43174448168AC8A">
+          <a href="media/elk.mp4" data-play="elk">
+            <div class="frame"><img src="media/elk.webp" width="768" height="432" alt="海边草地上的罗斯福马鹿"><i class="play" aria-hidden="true"></i><span class="duration" data-duration>00:36</span></div>
+            <div class="film-text"><p>野生动物 · 红杉公园</p><h3>雾岸上的鹿群</h3></div>
+          </a>
+        </article>
+        <article class="film" id="canyon" data-category="forest" data-place="蕨类峡谷"
+                 data-note="窄谷两侧的岩壁覆满蕨类。镜头贴着溪面穿过谷底，再抬向湿润的岩壁。"
+                 data-credit="NPS / Bryan Frohbieter"
+                 data-source="https://www.nps.gov/media/video/view.htm?id=5C2A8FF8-03F3-47C8-82C7-8375B1669AAB">
+          <a href="media/canyon.mp4" data-play="canyon">
+            <div class="frame"><img src="media/canyon.webp" width="768" height="432" loading="lazy" alt="长满蕨类的峡谷与浅溪"><i class="play" aria-hidden="true"></i><span class="duration" data-duration>01:29</span></div>
+            <div class="film-text"><p>森林 · 蕨类峡谷</p><h3>蕨谷深处</h3></div>
+          </a>
+        </article>
+        <article class="film" id="desert" data-category="land" data-place="约书亚树国家公园"
+                 data-note="来自公园北入口和西入口的两段延时影像。云层掠过矮山，日落把树的剪影留在天际。"
+                 data-credit="美国国家公园管理局（NPS）· 约书亚树国家公园"
+                 data-source="https://www.nps.gov/jotr/learn/photosmultimedia/broll.htm">
+          <a href="media/desert.mp4" data-play="desert">
+            <div class="frame"><img src="media/desert.webp" width="768" height="432" loading="lazy" alt="约书亚树与荒漠上的日落云层"><i class="play" aria-hidden="true"></i><span class="duration" data-duration>00:29</span></div>
+            <div class="film-text"><p>地貌 · 约书亚树公园</p><h3>荒漠的最后一束光</h3></div>
+          </a>
+        </article>
+        <article class="film" id="creek" data-category="forest" data-place="Lost Man Creek"
+                 data-note="清浅的溪水流经卵石，林间的一阵风带动枝叶。保留了拍摄时的水声与林间环境声。"
+                 data-credit="NPS / G Litten"
+                 data-source="https://www.nps.gov/media/video/view.htm?id=8AF3D83E-F14F-CA00-D55B626EDE6D3F45">
+          <a href="media/creek.mp4" data-play="creek">
+            <div class="frame"><img src="media/creek.webp" width="768" height="432" loading="lazy" alt="树影下的溪水流过石滩"><i class="play" aria-hidden="true"></i><span class="duration" data-duration>01:50</span></div>
+            <div class="film-text"><p>森林 · Lost Man Creek</p><h3>溪声入林</h3></div>
+          </a>
+        </article>
+        <article class="film" id="hills" data-category="land" data-place="Bald Hills 高地"
+                 data-note="从红杉林向内陆移动，树木让位给开阔的草坡。延时镜头记录云影越过连绵的山脊。"
+                 data-credit="美国国家公园管理局（NPS）· 红杉国家和州立公园"
+                 data-source="https://www.nps.gov/redw/learn/photosmultimedia/broll.htm">
+          <a href="media/hills.mp4" data-play="hills">
+            <div class="frame"><img src="media/hills.webp" width="768" height="432" loading="lazy" alt="云影越过开阔的草坡与山脊"><i class="play" aria-hidden="true"></i><span class="duration" data-duration>00:46</span></div>
+            <div class="film-text"><p>地貌 · Bald Hills</p><h3>风穿过草坡</h3></div>
+          </a>
+        </article>
+      </div>
+    </section>
   </main>
+
+  <footer id="sources">
+    <div class="wrap footer-inner">
+      <div>
+        <a class="wordmark" href="#top"><i class="brand-mark" aria-hidden="true"></i><span><strong>旷野片库</strong><small>OPEN COUNTRY</small></span></a>
+        <p>收录北美西部户外实拍影像。每部影片的拍摄出处见播放页。</p>
+      </div>
+      <div class="source-links">
+        <h2>素材来源</h2>
+        <a href="https://www.usgs.gov/media/videos/california-coastal-surveys-b-roll-aerial-footage">美国地质调查局（USGS）</a>
+        <a href="https://www.nps.gov/redw/learn/photosmultimedia/broll.htm">美国国家公园管理局（NPS）</a>
+      </div>
+      <a class="back-top" href="#top">返回顶部 <span aria-hidden="true">↑</span></a>
+    </div>
+  </footer>
+
+  <dialog class="player" aria-labelledby="player-title">
+    <div class="player-top">
+      <p id="player-place"></p>
+      <form method="dialog"><button type="submit" aria-label="关闭播放窗" autofocus>×</button></form>
+    </div>
+    <video id="player-video" aria-labelledby="player-title" controls playsinline preload="none"></video>
+    <p id="player-error" role="status" hidden>影片无法播放。<a id="player-file">打开 MP4 文件</a></p>
+    <div class="player-details">
+      <div>
+        <h2 id="player-title"></h2>
+        <p id="player-note"></p>
+        <p class="credit">影像来源 <a id="player-source"></a> <a id="player-secondary" hidden>红杉海岸雾景（NPS）</a></p>
+      </div>
+      <button type="button" id="player-next">下一部 <span aria-hidden="true">→</span></button>
+    </div>
+  </dialog>
 </body>
 </html>

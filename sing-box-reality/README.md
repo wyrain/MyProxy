@@ -14,6 +14,12 @@ sudo bash ./install.sh --domain video.example.com --ipv4 VPS_PUBLIC_IPV4 --email
 
 脚本会在视频站和 VLESS 自检通过后打印 `vless://` 链接。用支持 REALITY Vision 的客户端导入，并从 VPS 外部访问 `https://你的子域名/` 完成公网验证。脚本会复用同域名的节点凭据和有效证书，重复执行可用于恢复或更新部署。
 
+## 视频站
+
+「旷野片库」包含八部自然短片、分类目录、独立播放窗和可分享的影片链接。封面来自片中的真实画面。MP4 和 WebP 均随仓库部署，由本机 Nginx 提供，支持视频进度拖动。影片详情链接至各自的原始素材，画面经过剪辑及网页编码。 [美国地质调查局航拍档案](https://www.usgs.gov/media/videos/california-coastal-surveys-b-roll-aerial-footage) · [美国国家公园管理局影像档案](https://www.nps.gov/redw/learn/photosmultimedia/broll.htm)
+
+已安装上一版的 VPS，从更新后的部署目录执行 `sudo bash ./install.sh --update`。安装器会整体更换站点文件并执行回落自检，失败时会恢复上一版站点。
+
 ## 日常管理
 
 ```bash

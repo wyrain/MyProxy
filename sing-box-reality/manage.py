@@ -1,0 +1,1001 @@
+import argparse
+import base64
+from contextlib import contextmanager
+import fcntl
+import grp
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from urllib.parse import quote, urlencode
+import uuid
+
+
+CORE_VERSION = "1.14.4"
+CORE_HASHES = {
+    "x86_64": ("amd64", "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968"),
+    "aarch64": ("arm64", "436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26"),
+}
+ACME_VERSION = "3.1.7"
+ACME_HASH = "35bf6b947478666be137f938f77c5089954f120798220e6fff390949c5ea5692"
+FLOW = "xtls-rprx-vision"
+SS_METHOD = "chacha20-ietf-poly1305"
+FALLBACK_PORT = 8443
+NAME = "sing-box-reality"
+SERVICE = NAME + ".service"
+RENEW_SERVICE = NAME + "-renew.service"
+TIMER = NAME + "-renew.timer"
+APP = Path("/usr/local/lib") / NAME
+CORE = APP / "sing-box"
+ACME = APP / "acme.sh"
+ENTRY = Path("/usr/local/bin/sing-box-manage")
+CONFIG = Path("/etc") / NAME / "config.json"
+DATA = Path("/var/lib") / NAME
+STATE = DATA / "state.json"
+ACME_HOME = DATA / "acme"
+WEB = Path("/var/www") / NAME
+WEB_CONF = Path("/etc/nginx/conf.d") / (NAME + ".conf")
+SYSTEMD = Path("/etc/systemd/system")
+BBR_CONF = Path("/etc/sysctl.d/90-sing-box-reality-bbr.conf")
+BBR_MODULES = Path("/etc/modules-load.d") / (NAME + ".conf")
+MARKER = "Field Notes"
+
+
+class Error(Exception):
+    pass
+
+
+def run(*args, capture=False, check=True, timeout=30, **kwargs):
+    return subprocess.run(
+        args, encoding="utf-8", errors="replace", check=check, timeout=timeout,
+        capture_output=capture, **kwargs
+    )
+
+
+def systemctl(*args, **kwargs):
+    return run("systemctl", *args, **kwargs)
+
+
+def is_active(unit):
+    return systemctl("is-active", "--quiet", unit, check=False).returncode == 0
+
+
+def is_enabled(unit):
+    return systemctl("is-enabled", "--quiet", unit, check=False).returncode == 0
+
+
+def write_file(path, data, mode=0o600, gid=0):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+        temp = Path(staged.name)
+        try:
+            staged.write(data.encode() if isinstance(data, str) else data)
+            os.fchmod(staged.fileno(), mode)
+            os.fchown(staged.fileno(), 0, gid)
+            staged.flush()
+            os.fsync(staged.fileno())
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def write_json(path, value, mode=0o600, gid=0):
+    write_file(path, json.dumps(value, indent=2) + "\n", mode, gid)
+
+
+def get_state():
+    if not STATE.is_file():
+        raise Error("请先运行 install.sh 完成部署。")
+    return json.loads(STATE.read_text())
+
+
+@contextmanager
+def lock():
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = DATA.stat()
+    if DATA.is_symlink() or info.st_uid != 0 or info.st_mode & 0o077:
+        raise Error(f"{DATA} 必须是 root 专用的目录。")
+    with (DATA / "lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def rollback_services(saved_services):
+    systemctl("daemon-reload")
+    failures = []
+    for unit, active, enabled in saved_services:
+        try:
+            if enabled:
+                systemctl("enable", unit)
+            elif is_enabled(unit):
+                systemctl("disable", unit)
+            if active:
+                action = "reload-or-restart" if unit == "nginx.service" else "restart"
+                systemctl(action, unit)
+            else:
+                systemctl("stop", unit, check=False, capture=True)
+        except subprocess.SubprocessError:
+            failures.append(unit)
+    if failures:
+        raise Error("无法恢复服务 " + "，".join(failures))
+
+
+@contextmanager
+def deployment(files, units):
+    saved_files = {}
+    saved_services = [(unit, is_active(unit), is_enabled(unit)) for unit in units]
+    with tempfile.TemporaryDirectory(prefix="restore-", dir=DATA) as staging:
+        for index, path in enumerate(files):
+            if path.exists():
+                backup = Path(staging) / str(index)
+                shutil.copy2(path, backup)
+                saved_files[path] = (backup, path.stat())
+            else:
+                saved_files[path] = None
+        try:
+            yield
+        except BaseException:
+            failed = []
+            for unit, was_active, _ in saved_services:
+                if not was_active:
+                    try:
+                        systemctl("stop", unit, check=False, capture=True)
+                    except (OSError, subprocess.SubprocessError):
+                        failed.append(f"停止 {unit}")
+            for path, saved in saved_files.items():
+                try:
+                    if saved is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        backup, stat = saved
+                        write_file(path, backup.read_bytes(), stat.st_mode & 0o777, stat.st_gid)
+                except OSError:
+                    failed.append(str(path))
+            try:
+                rollback_services(saved_services)
+            except (Error, OSError, subprocess.SubprocessError) as exc:
+                failed.append(str(exc))
+            if failed:
+                print("以下回滚步骤失败，需检查服务状态。 " + "，".join(failed), file=sys.stderr)
+            else:
+                print("已恢复变更前的配置。", file=sys.stderr)
+            raise
+
+
+def normalize_domain(value):
+    domain = value.strip().lower()
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if len(domain) > 253 or not re.fullmatch(rf"(?:{label}\.)+{label}", domain):
+        raise Error("请输入已配置纯 DNS 解析的 ASCII 子域名。")
+    return domain
+
+
+def validate_ip(value):
+    addr = ipaddress.IPv4Address(value)
+    if not addr.is_global or addr.is_multicast or addr.is_reserved:
+        raise Error("请输入 VPS 的公网 IPv4 地址。")
+    return value
+
+
+def validate_email(value):
+    if not re.fullmatch(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", value):
+        raise Error("请输入有效的 ACME 注册邮箱。")
+    return value
+
+
+def validate_port(value, shadow=False):
+    port = int(value)
+    if not 1 <= port <= 65535 or port in (80, FALLBACK_PORT) or (shadow and port < 1024):
+        raise Error("端口不可用。80 和 8443 为保留端口，Shadowsocks 使用 1024 以上端口。")
+    return port
+
+
+def validate_dns(domain, ipv4):
+    answers = {}
+    for record in ("A", "AAAA", "CNAME"):
+        result = run("dig", "+short", "+tries=2", "+time=4", domain + ".", record, capture=True)
+        answers[record] = set(result.stdout.splitlines())
+    if answers["A"] != {ipv4} or answers["AAAA"] or answers["CNAME"]:
+        raise Error(f"{domain} 需要一条直指 {ipv4} 的 A 记录，请检查 DNS 生效和代理模式。")
+
+
+def listener(protocol, port):
+    flags = "-Hlnpt" if protocol == "TCP" else "-Hlnpu"
+    return run("ss", flags, f"sport = :{port}", capture=True).stdout.splitlines()
+
+
+def require_port(protocol, port, owner=None, pid=None):
+    rows = listener(protocol, port)
+    if owner is not None:
+        rows = [row for row in rows if f'("{owner}",' not in row]
+    if pid:
+        rows = [row for row in rows if f"pid={pid}," not in row]
+    if rows:
+        raise Error(f"{protocol} {port} 已被占用。请先调整现有服务或选用其他端口。\n" + "\n".join(rows))
+
+
+def check_ports(state, previous):
+    pid = systemctl("show", "-p", "MainPID", "--value", SERVICE, check=False, capture=True).stdout.strip()
+    service_pid = pid if previous and pid != "0" else None
+    require_port("TCP", 80, owner="nginx")
+    require_port("TCP", FALLBACK_PORT, owner="nginx" if previous else None)
+    require_port("TCP", state["port"], pid=service_pid)
+    if state["ss_enabled"]:
+        if state["ss_port"] == state["port"]:
+            raise Error("Shadowsocks 与 VLESS 需使用独立端口。")
+        require_port("TCP", state["ss_port"], pid=service_pid)
+        require_port("UDP", state["ss_port"], pid=service_pid)
+
+
+def download(url, digest, output):
+    run("curl", "-q", "--fail", "--silent", "--show-error", "--location", "--retry", "2",
+        "--proto", "=https", "--proto-redir", "=https", "--output", output, url, timeout=240)
+    with output.open("rb") as payload:
+        actual = hashlib.file_digest(payload, "sha256").hexdigest()
+    if actual != digest:
+        raise Error(f"下载校验失败，实际 SHA-256 为 {actual}。")
+
+
+def install_runtime(source, staging):
+    platform_key = platform.machine()
+    if platform_key not in CORE_HASHES:
+        raise Error(f"暂不支持 {platform_key} 架构。")
+    arch, digest = CORE_HASHES[platform_key]
+    filename = f"sing-box-{CORE_VERSION}-linux-{arch}"
+    archive = staging / "sing-box.tar.gz"
+    url = f"https://github.com/SagerNet/sing-box/releases/download/v{CORE_VERSION}/{filename}.tar.gz"
+    installed_version = ""
+    if CORE.is_file():
+        installed_version = run(CORE, "version", capture=True, check=False).stdout.partition("\n")[0]
+    if installed_version != f"sing-box version {CORE_VERSION}":
+        download(url, digest, archive)
+        with tarfile.open(archive) as package:
+            with package.extractfile(f"{filename}/sing-box") as binary:
+                write_file(CORE, binary.read(), 0o755)
+    acme_url = f"https://raw.githubusercontent.com/acmesh-official/acme.sh/{ACME_VERSION}/acme.sh"
+    if not ACME.is_file() or hashlib.sha256(ACME.read_bytes()).hexdigest() != ACME_HASH:
+        download(acme_url, ACME_HASH, staging / "acme.sh")
+        write_file(ACME, (staging / "acme.sh").read_bytes(), 0o755)
+    write_file(APP / "manage.py", Path(__file__).read_bytes(), 0o644)
+    write_file(ENTRY, f'#!/bin/sh\nexec /usr/bin/python3 "{APP}/manage.py" "$@"\n', 0o755)
+    for name in ("index.html", "film.mp4"):
+        write_file(WEB / "site" / name, (source / "site" / name).read_bytes(), 0o644)
+
+
+def create_vless_identity():
+    result = run(CORE, "generate", "reality-keypair", capture=True).stdout
+    keys = dict(re.findall(r"(?im)^(private|public)[ _-]?key\s*:\s*([A-Za-z0-9_-]+)\s*$", result))
+    keys = {key.lower(): value for key, value in keys.items()}
+    if set(keys) != {"private", "public"} or any(len(value) != 43 for value in keys.values()):
+        raise Error("无法读取 sing-box 生成的 REALITY 密钥。")
+    return {
+        "uuid": str(uuid.uuid4()),
+        "private_key": keys["private"],
+        "public_key": keys["public"],
+        "short_id": secrets.token_hex(4),
+    }
+
+
+def core_config(state):
+    inbounds = [{
+        "type": "vless", "tag": "vless", "listen": "0.0.0.0", "listen_port": state["port"],
+        "users": [{"uuid": state["uuid"], "flow": FLOW}],
+        "tls": {
+            "enabled": True, "server_name": state["domain"],
+            "reality": {
+                "enabled": True, "private_key": state["private_key"], "short_id": [state["short_id"]],
+                "handshake": {"server": "127.0.0.1", "server_port": FALLBACK_PORT},
+            },
+        },
+    }]
+    if state["ss_enabled"]:
+        inbounds.append({
+            "type": "shadowsocks", "tag": "shadowsocks", "listen": "0.0.0.0",
+            "listen_port": state["ss_port"], "method": SS_METHOD, "password": state["ss_password"],
+        })
+    return {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds,
+            "outbounds": [{"type": "direct", "tag": "direct"}]}
+
+
+def node_link(state, protocol):
+    domain = state["domain"]
+    if protocol == "vless":
+        query = urlencode({
+            "type": "tcp", "encryption": "none", "security": "reality", "sni": domain,
+            "fp": "chrome", "pbk": state["public_key"], "sid": state["short_id"], "flow": FLOW,
+        })
+        return f'vless://{state["uuid"]}@{domain}:{state["port"]}?{query}#{quote(domain + "-REALITY")}'
+    if not state["ss_enabled"]:
+        raise Error("Shadowsocks 尚未启用。")
+    user = base64.urlsafe_b64encode(f'{SS_METHOD}:{state["ss_password"]}'.encode()).decode().rstrip("=")
+    return f'ss://{user}@{domain}:{state["ss_port"]}#{quote(domain + "-SS")}'
+
+
+def cert_paths(domain):
+    directory = DATA / "certs" / domain
+    return directory / "fullchain.pem", directory / "privkey.pem"
+
+
+def render_web(state, tls, pending=None):
+    domain = state["domain"]
+    authority = domain if state["port"] == 443 else f'{domain}:{state["port"]}'
+    names = " ".join(dict.fromkeys([domain, pending] if pending else [domain]))
+    config = f"""
+server {{
+    listen 0.0.0.0:80;
+    server_name {names};
+    location ^~ /.well-known/acme-challenge/ {{
+        root {WEB}/acme;
+        default_type text/plain;
+        try_files $uri =404;
+    }}
+    location / {{ return 301 https://{authority}$request_uri; }}
+}}
+"""
+    if tls:
+        cert, key = cert_paths(domain)
+        config += f"""
+server {{
+    listen 127.0.0.1:{FALLBACK_PORT} ssl http2 default_server;
+    server_name {domain};
+    ssl_certificate {cert};
+    ssl_certificate_key {key};
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519:prime256v1;
+    root {WEB}/site;
+    index index.html;
+    location / {{ try_files $uri $uri/ =404; }}
+}}
+"""
+    return config
+
+
+def reload_web():
+    run("nginx", "-t")
+    systemctl("reload-or-restart", "nginx.service")
+
+
+def acme(*args):
+    return run(
+        ACME, "--home", ACME_HOME, "--config-home", ACME_HOME, *args,
+        check=False, timeout=300
+    )
+
+
+def certificate_ready(domain):
+    cert, key = cert_paths(domain)
+    return cert.is_file() and key.is_file() and run(
+        "openssl", "x509", "-in", cert, "-noout", "-checkend", "3600", capture=True, check=False
+    ).returncode == 0
+
+
+def issue_certificate(state):
+    domain = state["domain"]
+    if certificate_ready(domain):
+        return
+    ACME_HOME.mkdir(mode=0o700, exist_ok=True)
+    issued = acme("--issue", "--server", "letsencrypt", "--accountemail", state["email"],
+                  "--keylength", "ec-256", "-d", domain, "--webroot", WEB / "acme")
+    if issued.returncode not in (0, 2):
+        raise Error("ACME 签发失败，请检查公网 TCP 80、DNS 和域名证书签发限制。")
+    cert, key = cert_paths(domain)
+    cert.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for path in (cert, key):
+        path.touch(mode=0o600, exist_ok=True)
+    installed = acme("--install-cert", "--ecc", "-d", domain, "--fullchain-file", cert,
+                     "--key-file", key, "--reloadcmd", "systemctl reload nginx.service")
+    if installed.returncode or not certificate_ready(domain):
+        raise Error("未能安装有效的域名证书。")
+
+
+def renew_certificate(state):
+    result = acme("--renew", "--ecc", "-d", state["domain"])
+    if result.returncode not in (0, 2):
+        raise Error("续期检查失败，请查看 ACME 输出以及 Nginx 的运行状态。")
+
+
+def install_units():
+    units = {
+        SERVICE: f"""[Unit]
+Description=sing-box VLESS REALITY and Shadowsocks
+Wants=network-online.target nginx.service
+After=network-online.target nginx.service
+
+[Service]
+User={NAME}
+Group={NAME}
+ExecStartPre=+/usr/bin/python3 {APP}/manage.py queues
+ExecStart={CORE} run -c {CONFIG}
+Restart=on-failure
+RestartSec=2
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
+""",
+        RENEW_SERVICE: f"""[Unit]
+Description=Renew the sing-box fallback HTTPS certificate
+Wants=network-online.target
+After=network-online.target nginx.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 {APP}/manage.py renew
+""",
+        TIMER: f"""[Unit]
+Description=Check the HTTPS certificate for renewal
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00
+RandomizedDelaySec=45min
+Persistent=true
+Unit={RENEW_SERVICE}
+
+[Install]
+WantedBy=timers.target
+""",
+    }
+    for unit, content in units.items():
+        write_file(SYSTEMD / unit, content, 0o644)
+    systemctl("daemon-reload")
+
+
+def sysctl_value(name):
+    return run("sysctl", "-n", name, capture=True).stdout.strip()
+
+
+def configure_bbr():
+    congestion = "net.ipv4.tcp_congestion_control"
+    queue = "net.core.default_qdisc"
+    try:
+        load_modules = []
+        for module in ("tcp_bbr", "sch_fq"):
+            if run("modprobe", module, check=False, capture=True).returncode == 0:
+                load_modules.append(module)
+        if "bbr" not in sysctl_value("net.ipv4.tcp_available_congestion_control").split():
+            raise Error("当前内核未提供原版 BBR。")
+        before = {congestion: sysctl_value(congestion), queue: sysctl_value(queue)}
+        try:
+            run("sysctl", "-w", f"{queue}=fq", f"{congestion}=bbr", capture=True)
+            if (sysctl_value(congestion), sysctl_value(queue)) != ("bbr", "fq"):
+                raise Error("系统未接受 BBR 和 FQ 设置。")
+            if load_modules:
+                write_file(BBR_MODULES, "\n".join(load_modules) + "\n", 0o644)
+            write_file(BBR_CONF, f"{queue} = fq\n{congestion} = bbr\n", 0o644)
+        except (Error, OSError, subprocess.SubprocessError):
+            run("sysctl", "-w", *(f"{name}={value}" for name, value in before.items()),
+                capture=True, check=False)
+            raise
+    except (Error, OSError, subprocess.SubprocessError) as exc:
+        print(f"BBR + FQ 未生效，继续部署代理。{exc}", file=sys.stderr)
+        return
+    print("已启用原版 BBR，并将默认队列设为 FQ。")
+
+
+def apply_interface_queues():
+    if not BBR_CONF.is_file():
+        return
+    if sysctl_value("net.ipv4.tcp_congestion_control") != "bbr":
+        return
+    routes = json.loads(run("ip", "-j", "-4", "route", "show", "default", capture=True).stdout)
+    devices = {route["dev"] for route in routes if "dev" in route}
+    replaceable = {"pfifo_fast", "fq_codel", "pfifo", "bfifo"}
+    for dev in sorted(devices):
+        queues = json.loads(run("tc", "-j", "qdisc", "show", "dev", dev, capture=True).stdout)
+        root = next((queue for queue in queues if queue.get("root")), None)
+        if root is None:
+            print(f"{dev} 无法识别当前 qdisc，保留现有队列。")
+            continue
+        if root["kind"] == "mq":
+            targets = [
+                ("parent", queue["parent"]) for queue in queues
+                if queue["kind"] in replaceable and "parent" in queue
+            ]
+        elif root["kind"] in replaceable:
+            targets = [("root",)]
+        else:
+            targets = []
+            if root["kind"] != "fq":
+                print(f"{dev} 当前使用 {root['kind']}，保留现有队列。")
+        for target in targets:
+            result = run("tc", "qdisc", "replace", "dev", dev, *target, "fq",
+                         capture=True, check=False)
+            if result.returncode:
+                print(f"{dev} {' '.join(target)} 无法应用 FQ。{result.stderr.strip()}")
+
+
+def curl_local(domain, port, path="/", *options):
+    return run(
+        "curl", "-q", "--silent", "--show-error", "--fail", "--max-time", "8",
+        "--resolve", f"{domain}:{port}:127.0.0.1", *options, f"https://{domain}:{port}{path}",
+        capture=True
+    ).stdout
+
+
+def check_site(state):
+    domain, port = state["domain"], state["port"]
+    output = curl_local(domain, port, "/", "--noproxy", "*", "--tlsv1.3", "--http2")
+    if MARKER not in output:
+        raise Error("通过 VLESS 入口打开的 HTTPS 页面不是部署的视频站。")
+    result = curl_local(
+        domain, port, "/film.mp4", "--noproxy", "*", "--tlsv1.3", "--http2",
+        "--range", "0-1023", "--output", os.devnull, "--write-out", "%{http_code} %{http_version}"
+    )
+    if result != "206 2":
+        raise Error(f"视频 HTTP/2 Range 自检失败，实际响应为 {result!r}。")
+    handshake = run("openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-servername", domain,
+                    "-verify_hostname", domain, "-verify_return_error", "-tls1_3",
+                    "-groups", "X25519", "-alpn", "h2", input="", capture=True, check=False)
+    if handshake.returncode or "ALPN protocol: h2" not in handshake.stdout:
+        raise Error("TLS 1.3、HTTP/2、X25519 或证书域名自检失败。")
+
+
+def ephemeral_port(transport=socket.SOCK_STREAM):
+    with socket.socket(socket.AF_INET, transport) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def client_config(state, protocol, socks_port, udp_port=None, echo_port=None):
+    client = {"type": protocol, "server": "127.0.0.1"}
+    if protocol == "vless":
+        client.update(server_port=state["port"], uuid=state["uuid"], flow=FLOW, tls={
+            "enabled": True, "server_name": state["domain"],
+            "utls": {"enabled": True, "fingerprint": "chrome"},
+            "reality": {"enabled": True, "public_key": state["public_key"], "short_id": state["short_id"]},
+        })
+    else:
+        client.update(server_port=state["ss_port"], method=SS_METHOD, password=state["ss_password"])
+    inbounds = [{"type": "mixed", "listen": "127.0.0.1", "listen_port": socks_port}]
+    if udp_port is not None:
+        inbounds.append({"type": "direct", "listen": "127.0.0.1", "listen_port": udp_port,
+                         "network": "udp", "override_address": "127.0.0.1", "override_port": echo_port})
+    return {"log": {"level": "warn"}, "inbounds": inbounds, "outbounds": [client]}
+
+
+@contextmanager
+def probe_client(config, port):
+    with tempfile.TemporaryDirectory(prefix="probe-", dir=DATA) as staging:
+        path = Path(staging) / "client.json"
+        write_json(path, config)
+        with tempfile.TemporaryFile() as log:
+            with subprocess.Popen([CORE, "run", "-c", path], stdout=log, stderr=log) as client:
+                try:
+                    for _ in range(50):
+                        if client.poll() is not None:
+                            break
+                        try:
+                            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                                break
+                        except OSError:
+                            time.sleep(0.1)
+                    else:
+                        raise Error("代理自检客户端启动超时。")
+                    if client.poll() is not None:
+                        log.seek(0)
+                        raise Error("代理自检客户端启动失败。 " + log.read().decode(errors="replace").strip())
+                    yield
+                finally:
+                    if client.poll() is None:
+                        client.terminate()
+                        try:
+                            client.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            client.kill()
+
+
+def check_proxy(state, protocol):
+    socks_port = ephemeral_port()
+    use_udp = protocol == "shadowsocks"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as echo:
+        echo.bind(("127.0.0.1", 0))
+        echo.settimeout(0.1)
+        echo_port = echo.getsockname()[1]
+        udp_port = ephemeral_port(socket.SOCK_DGRAM) if use_udp else None
+        config = client_config(state, protocol, socks_port, udp_port, echo_port)
+        with probe_client(config, socks_port):
+            output = curl_local(state["domain"], FALLBACK_PORT, "/", "--noproxy", "",
+                                "--socks5", f"127.0.0.1:{socks_port}")
+            if MARKER not in output:
+                raise Error(f"{protocol} TCP 代理自检失败。")
+            if use_udp:
+                check_udp(udp_port, echo)
+
+
+def check_udp(udp_port, echo):
+    stop = threading.Event()
+
+    def echo_packets():
+        while not stop.is_set():
+            try:
+                payload, sender = echo.recvfrom(1024)
+                echo.sendto(payload, sender)
+            except TimeoutError:
+                continue
+
+    responder = threading.Thread(target=echo_packets)
+    responder.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            payload = secrets.token_bytes(16)
+            probe.settimeout(2)
+            for _ in range(2):
+                probe.sendto(payload, ("127.0.0.1", udp_port))
+                try:
+                    if probe.recv(1024) == payload:
+                        return
+                except TimeoutError:
+                    pass
+        raise Error("Shadowsocks UDP 代理自检失败。")
+    finally:
+        stop.set()
+        responder.join()
+
+
+def health(state):
+    check_site(state)
+    check_proxy(state, "vless")
+    if state["ss_enabled"]:
+        check_proxy(state, "shadowsocks")
+
+
+def activate(state, previous, change_web):
+    gid = grp.getgrnam(NAME).gr_gid
+    with tempfile.TemporaryDirectory(prefix="config-", dir=DATA) as staging:
+        candidate = Path(staging) / "config.json"
+        write_json(candidate, core_config(state))
+        run(CORE, "check", "-c", candidate)
+        if change_web:
+            if not certificate_ready(state["domain"]):
+                http_state = previous or state
+                keep_tls = bool(previous and WEB_CONF.is_file() and certificate_ready(previous["domain"]))
+                write_file(WEB_CONF, render_web(http_state, keep_tls, pending=state["domain"]), 0o644)
+                reload_web()
+                issue_certificate(state)
+            write_file(WEB_CONF, render_web(state, True), 0o644)
+            reload_web()
+        write_file(CONFIG, candidate.read_bytes(), 0o640, gid)
+        systemctl("restart", SERVICE, timeout=55)
+        health(state)
+        write_json(STATE, state)
+
+
+def install_packages():
+    packages = ("ca-certificates", "curl", "dnsutils", "iproute2", "kmod", "nginx", "openssl", "procps")
+    missing = []
+    for name in packages:
+        pkg = run("dpkg-query", "-W", "--showformat=${db:Status-Status}", name,
+                  check=False, capture=True)
+        if pkg.stdout != "installed":
+            missing.append(name)
+    if missing:
+        run("apt-get", "update", timeout=240)
+        run("apt-get", "install", "-y", "--no-install-recommends", *missing, timeout=360,
+            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+
+
+def setup_dirs():
+    try:
+        pwd.getpwnam(NAME)
+    except KeyError:
+        run("useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", NAME)
+    APP.mkdir(mode=0o755, parents=True, exist_ok=True)
+    CONFIG.parent.mkdir(mode=0o750, exist_ok=True)
+    os.chown(CONFIG.parent, 0, grp.getgrnam(NAME).gr_gid)
+    for name in ("acme", "site"):
+        (WEB / name).mkdir(mode=0o755, parents=True, exist_ok=True)
+
+
+def managed_files():
+    return [
+        CONFIG, WEB_CONF, CORE, ACME, APP / "manage.py", ENTRY,
+        WEB / "site" / "index.html", WEB / "site" / "film.mp4",
+        SYSTEMD / SERVICE, SYSTEMD / RENEW_SERVICE, SYSTEMD / TIMER, STATE,
+    ]
+
+
+def install_node(args):
+    source = Path(__file__).resolve().parent
+    with lock():
+        previous = get_state() if STATE.exists() else None
+        if args.update and not previous:
+            raise Error("当前尚未安装，请提供 --domain、--ipv4 和 --email。")
+        if previous:
+            state = previous.copy()
+            supplied = {
+                "domain": normalize_domain(args.domain) if args.domain else None,
+                "ipv4": args.ipv4, "email": args.email, "port": args.vless_port,
+            }
+            if any(value is not None and state[key] != value for key, value in supplied.items()):
+                raise Error("已安装配置与参数不同。请从管理菜单修改 VLESS 域名或端口。")
+        else:
+            if not all((args.domain, args.ipv4, args.email)):
+                raise Error("首次部署需要 --domain、--ipv4 和 --email。")
+            state = {
+                "domain": normalize_domain(args.domain), "ipv4": validate_ip(args.ipv4),
+                "email": validate_email(args.email),
+                "port": validate_port(443 if args.vless_port is None else args.vless_port),
+                "ss_enabled": False, "ss_port": 8388, "ss_password": "",
+            }
+            if any(path.exists() or path.is_symlink() for path in (CONFIG, WEB_CONF, ENTRY, CORE, SYSTEMD / SERVICE)):
+                raise Error("检测到同名部署文件但缺少节点状态，请先检查现有安装。")
+        if shutil.which("ss"):
+            check_ports(state, previous)
+        install_packages()
+        validate_dns(state["domain"], state["ipv4"])
+        check_ports(state, previous)
+        setup_dirs()
+        with deployment(managed_files(), ("nginx.service", SERVICE, TIMER)):
+            with tempfile.TemporaryDirectory(prefix="download-", dir=DATA) as staging:
+                install_runtime(source, Path(staging))
+            install_units()
+            if not previous:
+                state.update(create_vless_identity())
+            if not args.skip_bbr:
+                configure_bbr()
+            activate(state, previous, change_web=True)
+            systemctl("enable", "nginx.service", SERVICE)
+            systemctl("enable", "--now", TIMER)
+        print("部署成功。运行 sudo sing-box-manage 可管理节点。")
+        show_links(state)
+
+
+def change_state(previous, changed):
+    with lock():
+        if get_state() != previous:
+            raise Error("配置已被其他会话修改，请重新选择菜单操作。")
+        if not is_active(SERVICE):
+            raise Error("请先从服务菜单启动 sing-box。")
+        check_ports(changed, previous)
+        domain_changed = previous["domain"] != changed["domain"]
+        if domain_changed:
+            validate_dns(changed["domain"], changed["ipv4"])
+        change_web = domain_changed or previous["port"] != changed["port"]
+        files, units = [STATE, CONFIG], [SERVICE]
+        if change_web:
+            files.append(WEB_CONF)
+            units.insert(0, "nginx.service")
+        with deployment(files, units):
+            activate(changed, previous, change_web)
+
+
+def show_links(state):
+    print(node_link(state, "vless"))
+    if state["ss_enabled"]:
+        print(node_link(state, "shadowsocks"))
+
+
+def status(state):
+    domain, port = state["domain"], state["port"]
+    authority = domain if port == 443 else f"{domain}:{port}"
+    print(f"视频站 https://{authority}/")
+    print(f"VLESS / REALITY SNI {domain}，TCP {port}")
+    print(f"Shadowsocks TCP/UDP {state['ss_port']}" if state["ss_enabled"] else "Shadowsocks 已停用")
+    sockets = [("TCP", 80), ("TCP", port), ("TCP", FALLBACK_PORT)]
+    if state["ss_enabled"]:
+        sockets += [("TCP", state["ss_port"]), ("UDP", state["ss_port"])]
+    for transport, selected_port in sockets:
+        print(f"{transport} {selected_port}", *listener(transport, selected_port), sep="\n")
+    cert, _ = cert_paths(domain)
+    run("openssl", "x509", "-in", cert, "-noout", "-enddate", check=False)
+    systemctl("status", "--no-pager", "--lines=8", SERVICE, "nginx.service", TIMER, check=False)
+    print("TCP 拥塞算法", sysctl_value("net.ipv4.tcp_congestion_control"))
+    print("默认 qdisc", sysctl_value("net.core.default_qdisc"))
+    run("tc", "qdisc", "show", check=False)
+
+
+def vless_menu(state):
+    print("1. 修改自有域名和 SNI\n2. 修改 VLESS 端口\n3. 轮换 UUID、REALITY 密钥和 Short ID")
+    selected = input("选择 [回车返回] ").strip()
+    if not selected:
+        return
+    changed = state.copy()
+    if selected == "1":
+        changed["domain"] = normalize_domain(input("新域名（先将 A 记录指向 VPS） "))
+    elif selected == "2":
+        changed["port"] = validate_port(input("新 TCP 端口（标准 HTTPS 使用 443） "))
+    elif selected == "3":
+        if input("旧 VLESS 链接将失效，输入 ROTATE 继续 ").strip() != "ROTATE":
+            return
+        changed.update(create_vless_identity())
+    else:
+        raise Error("请选择菜单中的编号。")
+    if changed == state:
+        return
+    change_state(state, changed)
+    print(node_link(changed, "vless"))
+    if changed["domain"] != state["domain"] and changed["ss_enabled"]:
+        print(node_link(changed, "shadowsocks"))
+    if changed["port"] != state["port"]:
+        print(f"请在云安全组和主机防火墙放行 TCP {changed['port']}。")
+
+
+def ss_menu(state):
+    print("1. 启用或停用\n2. 修改端口\n3. 轮换密码")
+    selected = input("选择 [回车返回] ").strip()
+    if not selected:
+        return
+    changed = state.copy()
+    if selected == "1":
+        if state["ss_enabled"]:
+            if input("停用 Shadowsocks？输入 y 继续 ").strip().lower() != "y":
+                return
+            changed["ss_enabled"] = False
+        else:
+            port = input(f"TCP/UDP 端口 [默认 {state['ss_port']}] ").strip() or state["ss_port"]
+            changed.update(ss_enabled=True, ss_port=validate_port(port, shadow=True))
+            if not state["ss_password"]:
+                changed["ss_password"] = secrets.token_hex(32)
+    elif selected == "2" and state["ss_enabled"]:
+        changed["ss_port"] = validate_port(input("新 TCP/UDP 端口 "), shadow=True)
+    elif selected == "3" and state["ss_enabled"]:
+        if input("旧 Shadowsocks 链接将失效，输入 ROTATE 继续 ").strip() != "ROTATE":
+            return
+        changed["ss_password"] = secrets.token_hex(32)
+    else:
+        raise Error("请先启用 Shadowsocks，或选择可用的菜单项。")
+    if changed == state:
+        return
+    change_state(state, changed)
+    if changed["ss_enabled"]:
+        print(node_link(changed, "shadowsocks"))
+        if not state["ss_enabled"] or changed["ss_port"] != state["ss_port"]:
+            print(f"请在云安全组和主机防火墙放行 TCP 和 UDP {changed['ss_port']}。")
+    else:
+        print("Shadowsocks 已停用。")
+
+
+def service_menu():
+    print("1. 启动 sing-box\n2. 停止 sing-box（暂停视频站公网 HTTPS）\n3. 重启 sing-box")
+    choice = input("选择 [回车返回] ").strip()
+    actions = {"1": "start", "2": "stop", "3": "restart"}
+    if not choice:
+        return
+    if choice not in actions:
+        raise Error("请选择菜单中的编号。")
+    with lock():
+        systemctl(actions[choice], SERVICE, timeout=55)
+
+
+def uninstall():
+    if input("将删除节点配置及凭据，输入 UNINSTALL 继续 ").strip() != "UNINSTALL":
+        return False
+    with lock():
+        get_state()
+        files = managed_files()
+        with deployment(files, ("nginx.service", SERVICE, TIMER)):
+            systemctl("disable", "--now", TIMER, SERVICE)
+            systemctl("stop", "--no-block", RENEW_SERVICE)
+            WEB_CONF.unlink(missing_ok=True)
+            reload_web()
+            for path in files:
+                path.unlink(missing_ok=True)
+            systemctl("daemon-reload")
+    print("已卸载节点。系统软件包、证书和 VPS 的 BBR 设置已保留。")
+    return True
+
+
+def menu():
+    while True:
+        state = get_state()
+        print("""
+sing-box 管理
+1. 状态、监听和最近日志
+2. 查看节点链接
+3. 管理 VLESS / REALITY
+4. 管理 Shadowsocks
+5. 服务启停
+6. 检查回落及代理
+7. 检查证书续期
+8. 从私有仓库的本地检出更新
+9. 卸载
+0. 退出
+""")
+        try:
+            choice = input("选择 ").strip()
+            if choice in ("0", ""):
+                return
+            if choice == "1":
+                status(state)
+            elif choice == "2":
+                show_links(state)
+            elif choice == "3":
+                vless_menu(state)
+            elif choice == "4":
+                ss_menu(state)
+            elif choice == "5":
+                service_menu()
+            elif choice in ("6", "7"):
+                with lock():
+                    if choice == "6":
+                        health(get_state())
+                        print("视频站与已启用的代理均通过自检。")
+                    else:
+                        renew_certificate(get_state())
+            elif choice == "8":
+                value = input("输入可信仓库中 install.sh 的绝对路径 [回车返回] ").strip()
+                if value:
+                    path = Path(value)
+                    if not path.is_absolute() or path.name != "install.sh" or not path.is_file():
+                        raise Error("请输入存在的 install.sh 的绝对路径。")
+                    run("bash", path, "--update", timeout=1200)
+            elif choice == "9":
+                if uninstall():
+                    return
+            else:
+                print("请选择菜单中的编号。")
+        except EOFError:
+            return
+        except (Error, ValueError, OSError, subprocess.SubprocessError) as exc:
+            print(f"操作失败。{exc}", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="管理 VLESS REALITY 和 Shadowsocks")
+    commands = parser.add_subparsers(dest="command")
+    install = commands.add_parser("install", help="部署或更新")
+    install.add_argument("--domain", help="自己的子域名，作为节点、SNI 和证书名称")
+    install.add_argument("--ipv4", help="VPS 公网 IPv4")
+    install.add_argument("--email", help="Let's Encrypt 注册邮箱")
+    install.add_argument("--vless-port", type=int, help="首次安装的 VLESS TCP 端口，默认 443")
+    install.add_argument("--skip-bbr", action="store_true", help="跳过本次安装的 BBR 配置")
+    install.add_argument("--update", action="store_true", help="更新现有安装并保留节点配置")
+    commands.add_parser("links", help="显示已启用节点的链接")
+    commands.add_parser("status", help="显示服务和证书状态")
+    commands.add_parser("check", help="检查站点和代理")
+    commands.add_parser("renew", help="运行证书续期检查")
+    commands.add_parser("queues", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise Error("请以 root 或 sudo 运行。")
+    if args.command == "install":
+        install_node(args)
+    elif args.command == "links":
+        show_links(get_state())
+    elif args.command == "status":
+        status(get_state())
+    elif args.command in ("check", "renew"):
+        with lock():
+            action = health if args.command == "check" else renew_certificate
+            action(get_state())
+    elif args.command == "queues":
+        try:
+            apply_interface_queues()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"未能配置实际网卡队列。{exc}", file=sys.stderr)
+    else:
+        menu()
+
+
+def interrupted(*_):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    signal.signal(signal.SIGHUP, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (Error, ValueError, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"操作失败。{exc}")

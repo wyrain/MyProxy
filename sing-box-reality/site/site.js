@@ -53,6 +53,15 @@ function openFilm(card, play) {
   if (play) video.play().catch(() => {});
 }
 
+function closeFilm(event) {
+  event?.preventDefault();
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+  dialog.close();
+  setFilmInAddress(null);
+}
+
 if (typeof dialog.showModal === "function") {
   document.addEventListener("click", (event) => {
     const link = event.target.closest("a[data-play]");
@@ -65,17 +74,13 @@ if (typeof dialog.showModal === "function") {
   document.getElementById("player-next").addEventListener("click", () => {
     openFilm(cards[(cards.indexOf(activeCard) + 1) % cards.length], true);
   });
+  dialog.querySelector("form").addEventListener("submit", closeFilm);
+  dialog.addEventListener("cancel", closeFilm);
   dialog.addEventListener("click", (event) => {
     if (event.target !== dialog) return;
     const bounds = dialog.getBoundingClientRect();
     if (event.clientX < bounds.left || event.clientX > bounds.right ||
-        event.clientY < bounds.top || event.clientY > bounds.bottom) dialog.close();
-  });
-  dialog.addEventListener("close", () => {
-    video.pause();
-    video.removeAttribute("src");
-    video.load();
-    setFilmInAddress(null);
+        event.clientY < bounds.top || event.clientY > bounds.bottom) closeFilm();
   });
   video.addEventListener("error", () => {
     if (dialog.open) error.hidden = false;

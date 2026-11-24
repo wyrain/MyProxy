@@ -53,9 +53,14 @@ APP = Path("/usr/local/lib") / NAME
 CORE = APP / "sing-box"
 ACME = APP / "acme.sh"
 ENTRY = Path("/usr/local/bin/sing-box-manage")
+SHORT_ENTRY = ENTRY.with_name("sbm")
+LAUNCHER = f'#!/bin/sh\nexec /usr/bin/python3 "{APP}/manage.py" "$@"\n'
 CONFIG = Path("/etc") / NAME / "config.json"
 DATA = Path("/var/lib") / NAME
 STATE = DATA / "state.json"
+SOURCE = DATA / "myproxy"
+SOURCE_URL = "git@github.com:wyrain/MyProxy.git"
+SOURCE_REVISION = DATA / "source-revision"
 ACME_HOME = DATA / "acme"
 WEB = Path("/var/www") / NAME
 WEB_CONF = Path("/etc/nginx/conf.d") / (NAME + ".conf")
@@ -139,12 +144,12 @@ def get_state():
 
 
 @contextmanager
-def lock():
+def lock(name="lock"):
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = DATA.stat()
     if DATA.is_symlink() or info.st_uid != 0 or info.st_mode & 0o077:
         raise Error(f"{DATA} 必须是 root 专用的目录。")
-    with (DATA / "lock").open("a") as handle:
+    with (DATA / name).open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
 
@@ -340,7 +345,8 @@ def install_runtime(source, staging):
         download(acme_url, ACME_HASH, staging / "acme.sh")
         write_file(ACME, (staging / "acme.sh").read_bytes(), 0o755)
     write_file(APP / "manage.py", Path(__file__).read_bytes(), 0o644)
-    write_file(ENTRY, f'#!/bin/sh\nexec /usr/bin/python3 "{APP}/manage.py" "$@"\n', 0o755)
+    for entry in (SHORT_ENTRY, ENTRY):
+        write_file(entry, LAUNCHER, 0o755)
     replace_directory(source / "site", WEB / "site", public=True)
 
 
@@ -853,7 +859,8 @@ def activate(state, previous, change_web, cn_updates):
 
 
 def install_packages():
-    packages = ("ca-certificates", "curl", "dnsutils", "iproute2", "kmod", "nginx", "openssl", "procps")
+    packages = ("ca-certificates", "curl", "dnsutils", "git", "iproute2", "kmod", "nginx",
+                "openssh-client", "openssl", "procps")
     missing = []
     for name in packages:
         pkg = run("dpkg-query", "-W", "--showformat=${db:Status-Status}", name,
@@ -880,7 +887,7 @@ def setup_dirs():
 
 def managed_files():
     return [
-        CONFIG, WEB_CONF, CORE, ACME, APP / "manage.py", ENTRY,
+        CONFIG, WEB_CONF, CORE, ACME, APP / "manage.py", SHORT_ENTRY, ENTRY, SOURCE_REVISION,
         WEB / "site",
         SYSTEMD / SERVICE, SYSTEMD / RENEW_SERVICE, SYSTEMD / TIMER, STATE,
         *(cn_rule_path(kind) for kind in CN_RULE_HASHES),
@@ -914,6 +921,9 @@ def install_node(args):
             }
             if any(path.exists() or path.is_symlink() for path in (CONFIG, WEB_CONF, ENTRY, CORE, SYSTEMD / SERVICE)):
                 raise Error("检测到同名部署文件但缺少节点状态，请先检查现有安装。")
+        if SHORT_ENTRY.is_symlink() or (SHORT_ENTRY.exists() and (
+                not SHORT_ENTRY.is_file() or SHORT_ENTRY.read_bytes() != LAUNCHER.encode())):
+            raise Error(f"{SHORT_ENTRY} 已被其他程序占用。")
         if shutil.which("ss"):
             check_ports(state, previous)
         require_ss_firewall(state)
@@ -922,6 +932,7 @@ def install_node(args):
         check_ports(state, previous)
         setup_dirs()
         cn_updates = fetch_cn_rules(state)
+        revision = source_revision() if source == SOURCE / "sing-box-reality" else None
         with deployment(managed_files(), ("nginx.service", SERVICE, TIMER)):
             with tempfile.TemporaryDirectory(prefix="download-", dir=DATA) as staging:
                 install_runtime(source, Path(staging))
@@ -933,8 +944,55 @@ def install_node(args):
             activate(state, previous, change_web=True, cn_updates=cn_updates)
             systemctl("enable", "nginx.service", SERVICE)
             systemctl("enable", "--now", TIMER)
-        print("部署成功。运行 sudo sing-box-manage 可管理节点。")
+            if revision:
+                write_file(SOURCE_REVISION, revision + "\n")
+            else:
+                SOURCE_REVISION.unlink(missing_ok=True)
+        print("部署成功。运行 sudo sbm 可管理节点。")
         show_links(state)
+
+
+def source_revision():
+    return run("git", "-C", SOURCE, "rev-parse", "HEAD", capture=True).stdout.strip()
+
+
+def update_script():
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
+           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"}
+    with lock("update.lock"):
+        get_state()
+        if not shutil.which("git") or not shutil.which("ssh"):
+            raise Error("请先安装 git 和 openssh-client。")
+        if SOURCE.is_symlink():
+            raise Error(f"更新目录不能是符号链接。{SOURCE}")
+        try:
+            if SOURCE.exists():
+                git = ("git", "-C", SOURCE)
+                if (not (SOURCE / ".git").is_dir()
+                        or run(*git, "remote", "get-url", "origin", capture=True).stdout.strip() != SOURCE_URL
+                        or run(*git, "branch", "--show-current", capture=True).stdout.strip() != "main"):
+                    raise Error(f"更新目录须检出 MyProxy 仓库的 main 分支。{SOURCE}")
+                if run(*git, "status", "--porcelain", capture=True).stdout.strip():
+                    raise Error(f"更新目录有本地修改，请先处理。{SOURCE}")
+                run(*git, "pull", "--ff-only", "--no-rebase", "origin", "main", env=env, timeout=300)
+                revision = source_revision()
+                fetched = run(*git, "rev-parse", "FETCH_HEAD", capture=True).stdout.strip()
+                if revision != fetched:
+                    raise Error(f"更新目录包含未发布的提交。{SOURCE}")
+            else:
+                with tempfile.TemporaryDirectory(prefix="src-", dir=DATA) as staging:
+                    checkout = Path(staging) / "myproxy"
+                    run("git", "clone", "--depth", "1", "--branch", "main", SOURCE_URL, checkout,
+                        env=env, timeout=300)
+                    checkout.rename(SOURCE)
+                revision = source_revision()
+        except subprocess.CalledProcessError as exc:
+            raise Error("无法同步 MyProxy。请检查 GitHub 连接、主机密钥和 root 的仓库读取权限。") from exc
+        if SOURCE_REVISION.is_file() and SOURCE_REVISION.read_text().strip() == revision:
+            print(f"已是最新版本（{revision[:8]}）。")
+            return False
+        run("bash", SOURCE / "sing-box-reality" / "install.sh", "--update", timeout=1200)
+        return True
 
 
 def change_state(previous, changed):
@@ -1144,12 +1202,8 @@ sing-box 管理
                     else:
                         renew_certificate(get_state())
             elif choice == "8":
-                value = input("输入已更新的私有仓库检出中 install.sh 的绝对路径 [回车返回] ").strip()
-                if value:
-                    path = Path(value)
-                    if not path.is_absolute() or path.name != "install.sh" or not path.is_file():
-                        raise Error("请输入存在的 install.sh 的绝对路径。")
-                    run("bash", path, "--update", timeout=1200)
+                if update_script():
+                    os.execv(SHORT_ENTRY, [str(SHORT_ENTRY)])
             elif choice == "9":
                 if uninstall():
                     return
@@ -1164,7 +1218,7 @@ sing-box 管理
 用「4」管理 Shadowsocks。其子菜单「禁止大陆访问」默认开启，限制 SS 的大陆来源和目标，需要 nftables。
 主菜单「10」的「禁止访问大陆」默认开启，限制 VLESS 和 Shadowsocks 代理连接的目标。
 用「7」触发一次证书续期检查。请保持公网 TCP 80 可用于证书验证。
-更新时先拉取私有仓库的新版本，再用「8」输入其中 install.sh 的绝对路径。
+用「8」从 MyProxy 私有仓库更新。VPS 的 root 需要该仓库的 SSH 读取权限。
 应用设置和更新时会重启 sing-box，现有代理连接可能短暂中断。
 """.strip())
                 input("按回车返回菜单 ")
@@ -1190,6 +1244,7 @@ def main():
     commands.add_parser("status", help="显示服务和证书状态")
     commands.add_parser("check", help="检查站点和代理")
     commands.add_parser("renew", help="运行证书续期检查")
+    commands.add_parser("update", help="从 MyProxy 私有仓库更新")
     commands.add_parser("queues", help=argparse.SUPPRESS)
     firewall = commands.add_parser("ss-firewall", help=argparse.SUPPRESS)
     firewall.add_argument("guard")
@@ -1202,6 +1257,8 @@ def main():
         show_links(get_state())
     elif args.command == "status":
         status(get_state())
+    elif args.command == "update":
+        update_script()
     elif args.command in ("check", "renew"):
         with lock():
             action = health if args.command == "check" else renew_certificate

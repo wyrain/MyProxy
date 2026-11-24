@@ -859,7 +859,7 @@ def activate(state, previous, change_web, cn_updates):
 
 
 def install_packages():
-    packages = ("ca-certificates", "curl", "dnsutils", "git", "iproute2", "kmod", "nginx",
+    packages = ("ca-certificates", "curl", "dnsutils", "git", "iproute2", "kmod", "nftables", "nginx",
                 "openssh-client", "openssl", "procps")
     missing = []
     for name in packages:
@@ -926,8 +926,8 @@ def install_node(args):
             raise Error(f"{SHORT_ENTRY} 已被其他程序占用。")
         if shutil.which("ss"):
             check_ports(state, previous)
-        require_ss_firewall(state)
         install_packages()
+        require_ss_firewall(state)
         validate_dns(state["domain"], state["ipv4"])
         check_ports(state, previous)
         setup_dirs()

@@ -17,6 +17,8 @@ sudo git clone --depth 1 --branch main git@github.com:wyrain/MyProxy.git "$MYPRO
 sudo bash "$MYPROXY_DIR/sing-box-reality/install.sh" --domain video.example.com --ipv4 VPS_PUBLIC_IPV4 --email you@example.com
 ```
 
+安装和更新时都会检查系统依赖，通过 APT 补装缺失的软件包。即使 Shadowsocks 尚未启用，也会预先安装 `nftables`，方便之后直接在菜单中启用。
+
 脚本会在视频站和 VLESS 自检通过后打印 `vless://` 链接。用支持 REALITY Vision 的客户端导入，并从 VPS 外部访问 `https://你的子域名/` 完成公网验证。脚本会复用同域名的节点凭据和有效证书，重复执行可用于恢复或更新部署。
 
 已安装旧版的 VPS，在完成第 3 步后，用第 4 步的命令检出新版，并将最后一行的首装参数换成 `--update`。这次升级会启用 `sbm` 和菜单更新功能，以后可直接在菜单里更新。也可以从本地上传的新版部署包中执行 `sudo bash ./install.sh --update` 完成这次升级。

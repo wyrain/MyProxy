@@ -1114,9 +1114,10 @@ sing-box 管理
 5. 服务启停
 6. 检查回落及代理
 7. 检查证书续期
-8. 从私有仓库的本地检出更新
+8. 更新脚本
 9. 卸载
 10. 阻断代理访问中国大陆
+11. 说明
 0. 退出
 """)
         try:
@@ -1141,7 +1142,7 @@ sing-box 管理
                     else:
                         renew_certificate(get_state())
             elif choice == "8":
-                value = input("输入可信仓库中 install.sh 的绝对路径 [回车返回] ").strip()
+                value = input("输入已更新的私有仓库检出中 install.sh 的绝对路径 [回车返回] ").strip()
                 if value:
                     path = Path(value)
                     if not path.is_absolute() or path.name != "install.sh" or not path.is_file():
@@ -1152,6 +1153,19 @@ sing-box 管理
                     return
             elif choice == "10":
                 cn_egress_menu(state)
+            elif choice == "11":
+                print("""
+使用说明
+
+用「1」查看服务、监听和日志，用「2」获取节点链接，用「6」检查视频站回落和代理连通性。
+用「3」修改 VLESS 的域名、SNI、端口或凭据。
+用「4」管理 Shadowsocks。启用时默认限制大陆来源和目标，需要 nftables。
+主菜单「10」可为代理会话设置额外的大陆出站限制。
+用「7」触发一次证书续期检查。请保持公网 TCP 80 可用于证书验证。
+更新时先拉取私有仓库的新版本，再用「8」输入其中 install.sh 的绝对路径。
+应用设置和更新时会重启 sing-box，现有代理连接可能短暂中断。
+""".strip())
+                input("按回车返回菜单 ")
             else:
                 print("请选择菜单中的编号。")
         except EOFError:

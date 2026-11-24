@@ -42,6 +42,8 @@ CN_RULE_HASHES = {
 }
 FLOW = "xtls-rprx-vision"
 SS_METHOD = "chacha20-ietf-poly1305"
+SS_FIREWALL_TABLE = "sing_box_reality_ss"
+SS_EGRESS_MARK = 0x53530000
 FALLBACK_PORT = 8443
 NAME = "sing-box-reality"
 SERVICE = NAME + ".service"
@@ -189,7 +191,7 @@ def deployment(files, units):
         except BaseException:
             failed = []
             for unit, was_active, _ in saved_services:
-                if not was_active:
+                if not was_active or unit == SERVICE:
                     try:
                         systemctl("stop", unit, check=False, capture=True)
                     except (OSError, subprocess.SubprocessError):
@@ -295,8 +297,14 @@ def cn_rule_path(kind):
     return APP / f"{kind}-cn.srs"
 
 
+def ss_guard_port(state):
+    if state["ss_enabled"] and state.get("ss_non_cn_only", True):
+        return state["ss_port"]
+    return None
+
+
 def fetch_cn_rules(state):
-    if not state.get("block_cn_egress", False):
+    if not state.get("block_cn_egress", False) and ss_guard_port(state) is None:
         return {}
     updates = {}
     with tempfile.TemporaryDirectory(prefix="region-rules-", dir=DATA) as staging:
@@ -369,8 +377,11 @@ def core_config(state):
         })
     config = {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds,
               "outbounds": [{"type": "direct", "tag": "direct"}]}
-    if state.get("block_cn_egress", False):
-        proxies = [inbound["tag"] for inbound in inbounds]
+    guard_ss = ss_guard_port(state) is not None
+    block_all = state.get("block_cn_egress", False)
+    if block_all or guard_ss:
+        proxies = [inbound["tag"] for inbound in inbounds
+                   if block_all or inbound["tag"] == "shadowsocks"]
         config["dns"] = {"servers": [{"type": "local", "tag": "system-dns"}]}
         config["route"] = {
             "rule_set": [
@@ -383,6 +394,17 @@ def core_config(state):
                 {"inbound": proxies, "rule_set": "geoip-cn", "action": "reject"},
             ],
         }
+    if guard_ss:
+        config["outbounds"].append({
+            "type": "direct", "tag": "ss-direct", "routing_mark": SS_EGRESS_MARK,
+        })
+        config["route"]["rules"].insert(0, {
+            "inbound": "shadowsocks", "rule_set": "geoip-cn",
+            "rule_set_ip_cidr_match_source": True, "action": "reject",
+        })
+        config["route"]["rules"].append({
+            "inbound": "shadowsocks", "action": "route", "outbound": "ss-direct",
+        })
     return config
 
 
@@ -483,22 +505,84 @@ def renew_certificate(state):
         raise Error("续期检查失败，请查看 ACME 输出以及 Nginx 的运行状态。")
 
 
-def install_units():
-    units = {
-        SERVICE: f"""[Unit]
+def require_ss_firewall(state):
+    if ss_guard_port(state) is not None and shutil.which("nft") is None:
+        raise Error("Shadowsocks 大陆限制需要 nft 命令。请先安装 Debian 的 nftables 软件包。")
+
+
+def render_ss_firewall(port, uid, prefixes):
+    sets = []
+    for version in (4, 6):
+        family = ipaddress.IPv4Network if version == 4 else ipaddress.IPv6Network
+        networks = [network for network in prefixes if isinstance(network, family)]
+        if not networks:
+            raise Error(f"大陆 GeoIP 规则缺少 IPv{version} 地址段。")
+        elements = ",\n            ".join(map(str, ipaddress.collapse_addresses(networks)))
+        sets.append(f"""
+    set cn{version} {{
+        type ipv{version}_addr
+        flags interval
+        elements = {{
+            {elements}
+        }}
+    }}""")
+    return f"""add table inet {SS_FIREWALL_TABLE}
+delete table inet {SS_FIREWALL_TABLE}
+table inet {SS_FIREWALL_TABLE} {{
+    {"".join(sets)}
+    chain input {{
+        type filter hook input priority filter; policy accept;
+        meta l4proto {{ tcp, udp }} th dport {port} ip saddr @cn4 counter drop
+        meta l4proto {{ tcp, udp }} th dport {port} ip6 saddr @cn6 counter drop
+    }}
+    chain output {{
+        type filter hook output priority -175; policy accept;
+        meta skuid {uid} meta mark {SS_EGRESS_MARK:#x} ct direction original ip daddr @cn4 counter reject
+        meta skuid {uid} meta mark {SS_EGRESS_MARK:#x} ct direction original ip6 daddr @cn6 counter reject
+    }}
+}}
+"""
+
+
+def apply_ss_firewall(port, check_only=False):
+    nft = shutil.which("nft")
+    if port is None:
+        if nft and run(nft, "-t", "list", "table", "inet", SS_FIREWALL_TABLE,
+                       capture=True, check=False).returncode == 0:
+            run(nft, "delete", "table", "inet", SS_FIREWALL_TABLE)
+        return
+    if nft is None:
+        raise Error("Shadowsocks 大陆限制需要 nft 命令。")
+    with tempfile.TemporaryDirectory(prefix="ss-geoip-", dir=DATA) as staging:
+        decoded = Path(staging) / "geoip-cn.json"
+        run(CORE, "rule-set", "decompile", cn_rule_path("geoip"), "-o", decoded)
+        rules = json.loads(decoded.read_text())["rules"]
+        prefixes = [ipaddress.ip_network(cidr) for rule in rules for cidr in rule["ip_cidr"]]
+    uid = pwd.getpwnam(NAME).pw_uid
+    command = [nft, "-c"] if check_only else [nft]
+    run(*command, "-f", "-", input=render_ss_firewall(port, uid, prefixes), timeout=45)
+
+
+def core_service_unit(state):
+    port = ss_guard_port(state)
+    caps = "CAP_NET_BIND_SERVICE" if port is None else "CAP_NET_BIND_SERVICE CAP_NET_RAW"
+    firewall_arg = "clear" if port is None else str(port)
+    return f"""[Unit]
 Description=sing-box VLESS REALITY and Shadowsocks
 Wants=network-online.target nginx.service
-After=network-online.target nginx.service
+After=network-online.target nginx.service nftables.service
 
 [Service]
 User={NAME}
 Group={NAME}
 ExecStartPre=+/usr/bin/python3 {APP}/manage.py queues
+ExecStartPre=+/usr/bin/python3 {APP}/manage.py ss-firewall {firewall_arg}
 ExecStart={CORE} run -c {CONFIG}
+ExecStopPost=+/usr/bin/python3 {APP}/manage.py ss-firewall clear
 Restart=on-failure
 RestartSec=2
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities={caps}
+CapabilityBoundingSet={caps}
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
@@ -506,7 +590,12 @@ ProtectSystem=strict
 
 [Install]
 WantedBy=multi-user.target
-""",
+"""
+
+
+def install_units(state):
+    units = {
+        SERVICE: core_service_unit(state),
         RENEW_SERVICE: f"""[Unit]
 Description=Renew the sing-box fallback HTTPS certificate
 Wants=network-online.target
@@ -727,6 +816,10 @@ def check_udp(udp_port, echo):
 
 
 def health(state):
+    if ss_guard_port(state) is not None:
+        require_ss_firewall(state)
+        for chain in ("input", "output"):
+            run("nft", "list", "chain", "inet", SS_FIREWALL_TABLE, chain, capture=True)
     check_site(state)
     check_proxy(state, "vless")
     if state["ss_enabled"]:
@@ -741,6 +834,9 @@ def activate(state, previous, change_web, cn_updates):
         candidate = Path(staging) / "config.json"
         write_json(candidate, core_config(state))
         run(CORE, "check", "-c", candidate)
+        port = ss_guard_port(state)
+        if port is not None:
+            apply_ss_firewall(port, check_only=True)
         if change_web:
             if not certificate_ready(state["domain"]):
                 http_state = previous or state
@@ -814,11 +910,13 @@ def install_node(args):
                 "port": validate_port(443 if args.vless_port is None else args.vless_port),
                 "ss_enabled": False, "ss_port": 8388, "ss_password": "",
                 "block_cn_egress": False,
+                "ss_non_cn_only": True,
             }
             if any(path.exists() or path.is_symlink() for path in (CONFIG, WEB_CONF, ENTRY, CORE, SYSTEMD / SERVICE)):
                 raise Error("检测到同名部署文件但缺少节点状态，请先检查现有安装。")
         if shutil.which("ss"):
             check_ports(state, previous)
+        require_ss_firewall(state)
         install_packages()
         validate_dns(state["domain"], state["ipv4"])
         check_ports(state, previous)
@@ -827,7 +925,7 @@ def install_node(args):
         with deployment(managed_files(), ("nginx.service", SERVICE, TIMER)):
             with tempfile.TemporaryDirectory(prefix="download-", dir=DATA) as staging:
                 install_runtime(source, Path(staging))
-            install_units()
+            install_units(state)
             if not previous:
                 state.update(create_vless_identity())
             if not args.skip_bbr:
@@ -846,16 +944,23 @@ def change_state(previous, changed):
         if not is_active(SERVICE):
             raise Error("请先从服务菜单启动 sing-box。")
         check_ports(changed, previous)
+        require_ss_firewall(changed)
         domain_changed = previous["domain"] != changed["domain"]
         if domain_changed:
             validate_dns(changed["domain"], changed["ipv4"])
         change_web = domain_changed or previous["port"] != changed["port"]
         cn_updates = fetch_cn_rules(changed)
         files, units = [STATE, CONFIG, *cn_updates], [SERVICE]
+        change_service = ss_guard_port(changed) != ss_guard_port(previous)
+        if change_service:
+            files.append(SYSTEMD / SERVICE)
         if change_web:
             files.append(WEB_CONF)
             units.insert(0, "nginx.service")
         with deployment(files, units):
+            if change_service:
+                write_file(SYSTEMD / SERVICE, core_service_unit(changed), 0o644)
+                systemctl("daemon-reload")
             activate(changed, previous, change_web, cn_updates)
 
 
@@ -871,6 +976,7 @@ def status(state):
     print(f"视频站 https://{authority}/")
     print(f"VLESS / REALITY SNI {domain}，TCP {port}")
     print(f"Shadowsocks TCP/UDP {state['ss_port']}" if state["ss_enabled"] else "Shadowsocks 已停用")
+    print("Shadowsocks 限非中国大陆来源和目标", "已启用" if state.get("ss_non_cn_only", True) else "已关闭")
     print("阻断代理访问中国大陆", "已启用" if state.get("block_cn_egress", False) else "已关闭")
     sockets = [("TCP", 80), ("TCP", port), ("TCP", FALLBACK_PORT)]
     if state["ss_enabled"]:
@@ -912,11 +1018,20 @@ def vless_menu(state):
 
 
 def ss_menu(state):
-    print("1. 启用或停用\n2. 修改端口\n3. 轮换密码")
+    print("1. 启用或停用\n2. 修改端口\n3. 轮换密码\n4. 仅允许非中国大陆来源和目标")
     selected = input("选择 [回车返回] ").strip()
     if not selected:
         return
     changed = state.copy()
+    if selected == "4":
+        enabled = state.get("ss_non_cn_only", True)
+        action = "关闭" if enabled else "启用"
+        print(f"Shadowsocks 大陆进出站限制当前{'已启用' if enabled else '已关闭'}。")
+        if input(f"{action}并重启 sing-box？输入 y 继续 [回车返回] ").strip().lower() != "y":
+            return
+        change_state(state, {**state, "ss_non_cn_only": not enabled})
+        print(f"Shadowsocks 大陆进出站限制已{action}。")
+        return
     if selected == "1":
         if state["ss_enabled"]:
             if input("停用 Shadowsocks？输入 y 继续 ").strip().lower() != "y":
@@ -977,6 +1092,7 @@ def uninstall():
         with deployment(files, ("nginx.service", SERVICE, TIMER)):
             systemctl("disable", "--now", TIMER, SERVICE)
             systemctl("stop", "--no-block", RENEW_SERVICE)
+            apply_ss_firewall(None)
             WEB_CONF.unlink(missing_ok=True)
             reload_web()
             for path in files:
@@ -1059,6 +1175,8 @@ def main():
     commands.add_parser("check", help="检查站点和代理")
     commands.add_parser("renew", help="运行证书续期检查")
     commands.add_parser("queues", help=argparse.SUPPRESS)
+    firewall = commands.add_parser("ss-firewall", help=argparse.SUPPRESS)
+    firewall.add_argument("guard")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise Error("请以 root 或 sudo 运行。")
@@ -1077,6 +1195,8 @@ def main():
             apply_interface_queues()
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             print(f"未能配置实际网卡队列。{exc}", file=sys.stderr)
+    elif args.command == "ss-firewall":
+        apply_ss_firewall(None if args.guard == "clear" else validate_port(args.guard, shadow=True))
     else:
         menu()
 

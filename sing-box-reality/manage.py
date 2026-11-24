@@ -32,6 +32,14 @@ CORE_HASHES = {
 }
 ACME_VERSION = "3.1.7"
 ACME_HASH = "35bf6b947478666be137f938f77c5089954f120798220e6fff390949c5ea5692"
+CN_RULE_SOURCE = (
+    "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/"
+    "12381b9cde2576c8b0bd43bb09af463ec7a75d12/geo"
+)
+CN_RULE_HASHES = {
+    "geosite": "0e8a3bf62266fedd8b4dd7c11bb0bfb16ae34e86728b747179411e0dfbdcf1cb",
+    "geoip": "ad50a548317f437035735ea9aa117ff5c54f51124d9565a14629c7c0a34db918",
+}
 FLOW = "xtls-rprx-vision"
 SS_METHOD = "chacha20-ietf-poly1305"
 FALLBACK_PORT = 8443
@@ -283,6 +291,26 @@ def download(url, digest, output):
         raise Error(f"下载校验失败，实际 SHA-256 为 {actual}。")
 
 
+def cn_rule_path(kind):
+    return APP / f"{kind}-cn.srs"
+
+
+def fetch_cn_rules(state):
+    if not state.get("block_cn_egress", False):
+        return {}
+    updates = {}
+    with tempfile.TemporaryDirectory(prefix="region-rules-", dir=DATA) as staging:
+        for kind, digest in CN_RULE_HASHES.items():
+            target = cn_rule_path(kind)
+            if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest:
+                continue
+            candidate = Path(staging) / target.name
+            print(f"正在获取 {target.name} 并校验 SHA-256。")
+            download(f"{CN_RULE_SOURCE}/{kind}/cn.srs", digest, candidate)
+            updates[target] = candidate.read_bytes()
+    return updates
+
+
 def install_runtime(source, staging):
     platform_key = platform.machine()
     if platform_key not in CORE_HASHES:
@@ -339,8 +367,23 @@ def core_config(state):
             "type": "shadowsocks", "tag": "shadowsocks", "listen": "0.0.0.0",
             "listen_port": state["ss_port"], "method": SS_METHOD, "password": state["ss_password"],
         })
-    return {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds,
-            "outbounds": [{"type": "direct", "tag": "direct"}]}
+    config = {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds,
+              "outbounds": [{"type": "direct", "tag": "direct"}]}
+    if state.get("block_cn_egress", False):
+        proxies = [inbound["tag"] for inbound in inbounds]
+        config["dns"] = {"servers": [{"type": "local", "tag": "system-dns"}]}
+        config["route"] = {
+            "rule_set": [
+                {"type": "local", "format": "binary", "tag": f"{kind}-cn", "path": str(cn_rule_path(kind))}
+                for kind in CN_RULE_HASHES
+            ],
+            "rules": [
+                {"inbound": proxies, "rule_set": "geosite-cn", "action": "reject"},
+                {"inbound": proxies, "action": "resolve", "server": "system-dns"},
+                {"inbound": proxies, "rule_set": "geoip-cn", "action": "reject"},
+            ],
+        }
+    return config
 
 
 def node_link(state, protocol):
@@ -690,8 +733,10 @@ def health(state):
         check_proxy(state, "shadowsocks")
 
 
-def activate(state, previous, change_web):
+def activate(state, previous, change_web, cn_updates):
     gid = grp.getgrnam(NAME).gr_gid
+    for path, data in cn_updates.items():
+        write_file(path, data, 0o644)
     with tempfile.TemporaryDirectory(prefix="config-", dir=DATA) as staging:
         candidate = Path(staging) / "config.json"
         write_json(candidate, core_config(state))
@@ -742,6 +787,7 @@ def managed_files():
         CONFIG, WEB_CONF, CORE, ACME, APP / "manage.py", ENTRY,
         WEB / "site",
         SYSTEMD / SERVICE, SYSTEMD / RENEW_SERVICE, SYSTEMD / TIMER, STATE,
+        *(cn_rule_path(kind) for kind in CN_RULE_HASHES),
     ]
 
 
@@ -767,6 +813,7 @@ def install_node(args):
                 "email": validate_email(args.email),
                 "port": validate_port(443 if args.vless_port is None else args.vless_port),
                 "ss_enabled": False, "ss_port": 8388, "ss_password": "",
+                "block_cn_egress": False,
             }
             if any(path.exists() or path.is_symlink() for path in (CONFIG, WEB_CONF, ENTRY, CORE, SYSTEMD / SERVICE)):
                 raise Error("检测到同名部署文件但缺少节点状态，请先检查现有安装。")
@@ -776,6 +823,7 @@ def install_node(args):
         validate_dns(state["domain"], state["ipv4"])
         check_ports(state, previous)
         setup_dirs()
+        cn_updates = fetch_cn_rules(state)
         with deployment(managed_files(), ("nginx.service", SERVICE, TIMER)):
             with tempfile.TemporaryDirectory(prefix="download-", dir=DATA) as staging:
                 install_runtime(source, Path(staging))
@@ -784,7 +832,7 @@ def install_node(args):
                 state.update(create_vless_identity())
             if not args.skip_bbr:
                 configure_bbr()
-            activate(state, previous, change_web=True)
+            activate(state, previous, change_web=True, cn_updates=cn_updates)
             systemctl("enable", "nginx.service", SERVICE)
             systemctl("enable", "--now", TIMER)
         print("部署成功。运行 sudo sing-box-manage 可管理节点。")
@@ -802,12 +850,13 @@ def change_state(previous, changed):
         if domain_changed:
             validate_dns(changed["domain"], changed["ipv4"])
         change_web = domain_changed or previous["port"] != changed["port"]
-        files, units = [STATE, CONFIG], [SERVICE]
+        cn_updates = fetch_cn_rules(changed)
+        files, units = [STATE, CONFIG, *cn_updates], [SERVICE]
         if change_web:
             files.append(WEB_CONF)
             units.insert(0, "nginx.service")
         with deployment(files, units):
-            activate(changed, previous, change_web)
+            activate(changed, previous, change_web, cn_updates)
 
 
 def show_links(state):
@@ -822,6 +871,7 @@ def status(state):
     print(f"视频站 https://{authority}/")
     print(f"VLESS / REALITY SNI {domain}，TCP {port}")
     print(f"Shadowsocks TCP/UDP {state['ss_port']}" if state["ss_enabled"] else "Shadowsocks 已停用")
+    print("阻断代理访问中国大陆", "已启用" if state.get("block_cn_egress", False) else "已关闭")
     sockets = [("TCP", 80), ("TCP", port), ("TCP", FALLBACK_PORT)]
     if state["ss_enabled"]:
         sockets += [("TCP", state["ss_port"]), ("UDP", state["ss_port"])]
@@ -896,6 +946,16 @@ def ss_menu(state):
         print("Shadowsocks 已停用。")
 
 
+def cn_egress_menu(state):
+    enabled = state.get("block_cn_egress", False)
+    action = "关闭" if enabled else "启用"
+    print(f"阻断代理访问中国大陆当前{'已启用' if enabled else '已关闭'}。")
+    if input(f"{action}后将重启 sing-box。输入 y {action} [回车返回] ").strip().lower() != "y":
+        return
+    change_state(state, {**state, "block_cn_egress": not enabled})
+    print(f"阻断代理访问中国大陆已{action}。")
+
+
 def service_menu():
     print("1. 启动 sing-box\n2. 停止 sing-box（暂停视频站公网 HTTPS）\n3. 重启 sing-box")
     choice = input("选择 [回车返回] ").strip()
@@ -940,6 +1000,7 @@ sing-box 管理
 7. 检查证书续期
 8. 从私有仓库的本地检出更新
 9. 卸载
+10. 阻断代理访问中国大陆
 0. 退出
 """)
         try:
@@ -973,6 +1034,8 @@ sing-box 管理
             elif choice == "9":
                 if uninstall():
                     return
+            elif choice == "10":
+                cn_egress_menu(state)
             else:
                 print("请选择菜单中的编号。")
         except EOFError:

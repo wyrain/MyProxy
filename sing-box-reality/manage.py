@@ -304,7 +304,7 @@ def ss_guard_port(state):
 
 
 def fetch_cn_rules(state):
-    if not state.get("block_cn_egress", False) and ss_guard_port(state) is None:
+    if not state.get("block_cn_egress", True) and ss_guard_port(state) is None:
         return {}
     updates = {}
     with tempfile.TemporaryDirectory(prefix="region-rules-", dir=DATA) as staging:
@@ -378,7 +378,7 @@ def core_config(state):
     config = {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds,
               "outbounds": [{"type": "direct", "tag": "direct"}]}
     guard_ss = ss_guard_port(state) is not None
-    block_all = state.get("block_cn_egress", False)
+    block_all = state.get("block_cn_egress", True)
     if block_all or guard_ss:
         proxies = [inbound["tag"] for inbound in inbounds
                    if block_all or inbound["tag"] == "shadowsocks"]
@@ -909,7 +909,7 @@ def install_node(args):
                 "email": validate_email(args.email),
                 "port": validate_port(443 if args.vless_port is None else args.vless_port),
                 "ss_enabled": False, "ss_port": 8388, "ss_password": "",
-                "block_cn_egress": False,
+                "block_cn_egress": True,
                 "ss_non_cn_only": True,
             }
             if any(path.exists() or path.is_symlink() for path in (CONFIG, WEB_CONF, ENTRY, CORE, SYSTEMD / SERVICE)):
@@ -976,8 +976,8 @@ def status(state):
     print(f"视频站 https://{authority}/")
     print(f"VLESS / REALITY SNI {domain}，TCP {port}")
     print(f"Shadowsocks TCP/UDP {state['ss_port']}" if state["ss_enabled"] else "Shadowsocks 已停用")
-    print("Shadowsocks 限非中国大陆来源和目标", "已启用" if state.get("ss_non_cn_only", True) else "已关闭")
-    print("阻断代理访问中国大陆", "已启用" if state.get("block_cn_egress", False) else "已关闭")
+    print("SS 禁止大陆访问", "已启用" if state.get("ss_non_cn_only", True) else "已关闭")
+    print("禁止访问大陆", "已启用" if state.get("block_cn_egress", True) else "已关闭")
     sockets = [("TCP", 80), ("TCP", port), ("TCP", FALLBACK_PORT)]
     if state["ss_enabled"]:
         sockets += [("TCP", state["ss_port"]), ("UDP", state["ss_port"])]
@@ -1018,19 +1018,19 @@ def vless_menu(state):
 
 
 def ss_menu(state):
-    print("1. 启用或停用\n2. 修改端口\n3. 轮换密码\n4. 仅允许非中国大陆来源和目标")
+    enabled = state.get("ss_non_cn_only", True)
+    print(f"1. 启用或停用\n2. 修改端口\n3. 轮换密码\n4. 禁止大陆访问（{'开' if enabled else '关'}）")
     selected = input("选择 [回车返回] ").strip()
     if not selected:
         return
     changed = state.copy()
     if selected == "4":
-        enabled = state.get("ss_non_cn_only", True)
         action = "关闭" if enabled else "启用"
-        print(f"Shadowsocks 大陆进出站限制当前{'已启用' if enabled else '已关闭'}。")
+        print("此设置同时限制 Shadowsocks 的大陆来源和目标。")
         if input(f"{action}并重启 sing-box？输入 y 继续 [回车返回] ").strip().lower() != "y":
             return
         change_state(state, {**state, "ss_non_cn_only": not enabled})
-        print(f"Shadowsocks 大陆进出站限制已{action}。")
+        print(f"SS 禁止大陆访问已{action}。")
         return
     if selected == "1":
         if state["ss_enabled"]:
@@ -1062,13 +1062,13 @@ def ss_menu(state):
 
 
 def cn_egress_menu(state):
-    enabled = state.get("block_cn_egress", False)
+    enabled = state.get("block_cn_egress", True)
     action = "关闭" if enabled else "启用"
-    print(f"阻断代理访问中国大陆当前{'已启用' if enabled else '已关闭'}。")
+    print(f"禁止访问大陆当前{'已启用' if enabled else '已关闭'}。")
     if input(f"{action}后将重启 sing-box。输入 y {action} [回车返回] ").strip().lower() != "y":
         return
     change_state(state, {**state, "block_cn_egress": not enabled})
-    print(f"阻断代理访问中国大陆已{action}。")
+    print(f"禁止访问大陆已{action}。")
 
 
 def service_menu():
@@ -1105,18 +1105,20 @@ def uninstall():
 def menu():
     while True:
         state = get_state()
-        print("""
+        ss_restriction = "开" if state.get("ss_non_cn_only", True) else "关"
+        cn_egress = "开" if state.get("block_cn_egress", True) else "关"
+        print(f"""
 sing-box 管理
 1. 状态、监听和最近日志
 2. 查看节点链接
 3. 管理 VLESS / REALITY
-4. 管理 Shadowsocks
+4. 管理 Shadowsocks · SS 禁止大陆访问（{ss_restriction}）
 5. 服务启停
 6. 检查回落及代理
 7. 检查证书续期
 8. 更新脚本
 9. 卸载
-10. 阻断代理访问中国大陆
+10. 禁止访问大陆（{cn_egress}）
 11. 说明
 0. 退出
 """)
@@ -1159,8 +1161,8 @@ sing-box 管理
 
 用「1」查看服务、监听和日志，用「2」获取节点链接，用「6」检查视频站回落和代理连通性。
 用「3」修改 VLESS 的域名、SNI、端口或凭据。
-用「4」管理 Shadowsocks。启用时默认限制大陆来源和目标，需要 nftables。
-主菜单「10」可为代理会话设置额外的大陆出站限制。
+用「4」管理 Shadowsocks。其子菜单「禁止大陆访问」默认开启，限制 SS 的大陆来源和目标，需要 nftables。
+主菜单「10」的「禁止访问大陆」默认开启，限制 VLESS 和 Shadowsocks 代理连接的目标。
 用「7」触发一次证书续期检查。请保持公网 TCP 80 可用于证书验证。
 更新时先拉取私有仓库的新版本，再用「8」输入其中 install.sh 的绝对路径。
 应用设置和更新时会重启 sing-box，现有代理连接可能短暂中断。

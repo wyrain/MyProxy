@@ -31,10 +31,10 @@ sudo sing-box-manage check
 - **VLESS** 支持修改自有域名和 SNI、修改 TCP 端口、轮换 UUID、REALITY 密钥和 Short ID。切换域名前先配置新域名的 DNS。切换成功后使用输出的新链接。
 - **VLESS 端口** 默认为 443。改到其他端口后，代理和网站一起迁移，网站地址变为 `https://域名:新端口/`。在变更前放行新端口。端口 80 继续用于 ACME 和跳转。
 - **Shadowsocks** 默认关闭。开启时选择 TCP/UDP 端口，默认 8388，使用 `chacha20-ietf-poly1305`。在防火墙放行所选端口的 TCP 和 UDP。菜单提供 `ss://`、端口修改、密码轮换和停用。重新启用会复用已保存的密码。
-- **Shadowsocks 仅允许非中国大陆来源和目标** 默认开启，在「管理 Shadowsocks → 4」中设置。它按大陆 IPv4/IPv6 地址段过滤 Shadowsocks 端口的 TCP/UDP 入口，并以独立出站标记过滤该节点访问的目标地址。sing-box 同时拒绝命中大陆域名规则的代理会话。作为落地代理使用时，前置节点的出口地址须为非大陆 IP。
+- **SS 禁止大陆访问** 默认开启，在「管理 Shadowsocks → 4」中设置。它按大陆 IPv4/IPv6 地址段过滤 Shadowsocks 端口的 TCP/UDP 入口，并以独立出站标记过滤该节点访问的目标地址。sing-box 同时拒绝命中大陆域名规则的代理会话。作为落地代理使用时，前置节点的出口地址须为非大陆 IP。
 - **Shadowsocks 限制的部署条件** 包括 Debian 的 `nftables` 软件包和支持 `SO_MARK` 的内核。已有 Shadowsocks 节点升级后会采用此默认设置，防火墙校验失败会回滚。规则由 sing-box 服务启动时加载到独立 nftables 表。如果另外的防火墙工具执行过全量规则刷新，运行 `sudo sing-box-manage check` 检查，并通过服务菜单重启以重新加载。 [nftables 文档](https://netfilter.org/projects/nftables/manpage.html) · [Linux SO_MARK](https://man7.org/linux/man-pages/man7/socket.7.html)
-- **VLESS 的大陆出站限制** 由主菜单 `10` 管理。
-- **阻断代理访问中国大陆** 在管理菜单选择 `10` 启用或关闭，默认关闭。规则检查 VLESS 或 Shadowsocks 代理会话的目标，匹配大陆域名或 IPv4/IPv6 地址时拒绝请求。对其余域名请求，sing-box 使用 VPS 的 DNS 解析后检查目标 IP。首次启用会下载并校验规则集，开关状态在更新后继续生效。同一 UDP 会话内的多目标流量需要系统出站规则逐包约束。 [规则数据](https://github.com/MetaCubeX/meta-rules-dat/tree/12381b9cde2576c8b0bd43bb09af463ec7a75d12/geo)
+- **禁止访问大陆** 默认开启，在主菜单 `10` 设置。规则检查 VLESS 或 Shadowsocks 代理会话的目标，匹配大陆域名或 IPv4/IPv6 地址时拒绝请求。对其余域名请求，sing-box 使用 VPS 的 DNS 解析后检查目标 IP。首次启用会下载并校验规则集。同一 UDP 会话内的多目标流量需要系统出站规则逐包约束。 [规则数据](https://github.com/MetaCubeX/meta-rules-dat/tree/12381b9cde2576c8b0bd43bb09af463ec7a75d12/geo)
+- **菜单状态** 每次显示主菜单时，`4` 和 `10` 都会显示当前开关状态。更新会保留已保存的选择，缺少设置时按开启处理。
 - **服务和证书** 可查看服务状态和日志，运行连通性检查，或触发一次续期检查。两个协议共用一个 sing-box 实例，应用变更时已有连接可能短暂中断。
 - **更新脚本** 在可信的私有仓库检出新版本，选择主菜单 `8` 并输入该 `install.sh` 的绝对路径，也可执行 `sudo bash ./install.sh --update`。配置、证书和启用状态随更新保留。
 - **说明** 选择主菜单 `11` 查看节点、检查、证书和更新的用法。

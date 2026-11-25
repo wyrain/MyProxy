@@ -7,14 +7,14 @@
 1. 为自有子域名添加一条直接指向 VPS 公网 IPv4 的 A 记录。此版本使用纯 DNS 解析和 IPv4，请移除此子域名上的 AAAA 或 CNAME 记录并关闭 CDN 代理。
 2. 在云安全组和 VPS 防火墙开放公网 TCP 80、443。TCP 443 由 sing-box 独占。Nginx 在 TCP 80 提供 ACME 验证和 HTTPS 跳转，在回环地址 `127.0.0.1:8443` 提供视频站。现有 Caddy、Nginx 等服务已占用代理端口时，安装会显示监听进程并停止。
 3. 为 VPS 的 root 配置 MyProxy 仓库的只读 SSH Deploy Key。把公钥添加到 MyProxy 的 `Settings → Deploy keys`。用 `sudo ssh -T git@github.com` 首次连接时，对照 GitHub 公布的主机指纹进行确认。已经有 root 可用的仓库 SSH 凭据时，可直接使用。 [部署密钥](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys) · [GitHub 主机指纹](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
-4. 在 VPS 上将仓库检出到固定的 `myproxy` 目录，再安装。替换示例域名、IPv4 和邮箱。
+4. 在 VPS 上将仓库检出到固定的 `myproxy` 目录，再安装。替换示例域名、IPv4、邮箱以及节点所在国家或地区的两位代码。
 
 ```bash
 sudo apt-get install -y git openssh-client
 MYPROXY_DIR=/var/lib/sing-box-reality/myproxy
 sudo install -d -m 700 "$(dirname "$MYPROXY_DIR")"
 sudo git clone --depth 1 --branch main git@github.com:wyrain/MyProxy.git "$MYPROXY_DIR"
-sudo bash "$MYPROXY_DIR/sing-box-reality/install.sh" --domain video.example.com --ipv4 VPS_PUBLIC_IPV4 --email you@example.com
+sudo bash "$MYPROXY_DIR/sing-box-reality/install.sh" --domain video.example.com --ipv4 VPS_PUBLIC_IPV4 --email you@example.com --country US
 ```
 
 安装和更新时都会检查系统依赖，通过 APT 补装缺失的软件包。即使 Shadowsocks 尚未启用，也会预先安装 `nftables`，方便之后直接在菜单中启用。
@@ -36,6 +36,7 @@ sudo sbm check
 sudo sbm update
 ```
 
+- **节点名称** 使用国旗、SNI 第一段和小写协议名。例如 SNI 为 `nature.example.com`、国家代码为 `US` 时，显示 `🇺🇸 nature-vless` 和 `🇺🇸 nature-ss`。升级后可用菜单 `12` 或 `sudo sbm country US` 设置并获取新链接。设置国旗即时生效，重新导入链接可在客户端显示新名字。未设置国家代码时显示 🌐。
 - **VLESS** 支持修改自有域名和 SNI、修改 TCP 端口、轮换 UUID、REALITY 密钥和 Short ID。切换域名前先配置新域名的 DNS。切换成功后使用输出的新链接。
 - **VLESS 端口** 默认为 443。改到其他端口后，代理和网站一起迁移，网站地址变为 `https://域名:新端口/`。在变更前放行新端口。端口 80 继续用于 ACME 和跳转。
 - **Shadowsocks** 默认关闭。开启时选择 TCP/UDP 端口，默认 8388，使用 `chacha20-ietf-poly1305`。在防火墙放行所选端口的 TCP 和 UDP。菜单提供 `ss://`、端口修改、密码轮换和停用。重新启用会复用已保存的密码。

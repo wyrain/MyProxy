@@ -232,6 +232,13 @@ def normalize_domain(value):
     return domain
 
 
+def normalize_country_code(value):
+    code = value.strip()
+    if not re.fullmatch(r"[A-Za-z]{2}", code):
+        raise Error("请输入两位国家或地区代码，例如 US。")
+    return code.upper()
+
+
 def validate_ip(value):
     addr = ipaddress.IPv4Address(value)
     if not addr.is_global or addr.is_multicast or addr.is_reserved:
@@ -416,16 +423,20 @@ def core_config(state):
 
 def node_link(state, protocol):
     domain = state["domain"]
+    country = state.get("country_code")
+    flag = "".join(chr(0x1F1E6 + ord(letter) - ord("A")) for letter in country) if country else "🌐"
+    suffix = "vless" if protocol == "vless" else "ss"
+    name = quote(f"{flag} {domain.partition('.')[0]}-{suffix}")
     if protocol == "vless":
         query = urlencode({
             "type": "tcp", "encryption": "none", "security": "reality", "sni": domain,
             "fp": "chrome", "pbk": state["public_key"], "sid": state["short_id"], "flow": FLOW,
         })
-        return f'vless://{state["uuid"]}@{domain}:{state["port"]}?{query}#{quote(domain + "-REALITY")}'
+        return f'vless://{state["uuid"]}@{domain}:{state["port"]}?{query}#{name}'
     if not state["ss_enabled"]:
         raise Error("Shadowsocks 尚未启用。")
     user = base64.urlsafe_b64encode(f'{SS_METHOD}:{state["ss_password"]}'.encode()).decode().rstrip("=")
-    return f'ss://{user}@{domain}:{state["ss_port"]}#{quote(domain + "-SS")}'
+    return f'ss://{user}@{domain}:{state["ss_port"]}#{name}'
 
 
 def cert_paths(domain):
@@ -921,6 +932,8 @@ def install_node(args):
             }
             if any(path.exists() or path.is_symlink() for path in (CONFIG, WEB_CONF, ENTRY, CORE, SYSTEMD / SERVICE)):
                 raise Error("检测到同名部署文件但缺少节点状态，请先检查现有安装。")
+        if args.country is not None:
+            state["country_code"] = normalize_country_code(args.country)
         if SHORT_ENTRY.is_symlink() or (SHORT_ENTRY.exists() and (
                 not SHORT_ENTRY.is_file() or SHORT_ENTRY.read_bytes() != LAUNCHER.encode())):
             raise Error(f"{SHORT_ENTRY} 已被其他程序占用。")
@@ -1026,6 +1039,16 @@ def show_links(state):
     print(node_link(state, "vless"))
     if state["ss_enabled"]:
         print(node_link(state, "shadowsocks"))
+
+
+def set_node_country(value):
+    code = normalize_country_code(value)
+    with lock():
+        state = get_state()
+        if state.get("country_code") != code:
+            state["country_code"] = code
+            write_json(STATE, state)
+    show_links(state)
 
 
 def status(state):
@@ -1178,6 +1201,7 @@ sing-box 管理
 9. 卸载
 10. 禁止访问大陆（{cn_egress}）
 11. 说明
+12. 设置节点国旗
 0. 退出
 """)
         try:
@@ -1219,9 +1243,14 @@ sing-box 管理
 主菜单「10」的「禁止访问大陆」默认开启，限制 VLESS 和 Shadowsocks 代理连接的目标。
 用「7」触发一次证书续期检查。请保持公网 TCP 80 可用于证书验证。
 用「8」从 MyProxy 私有仓库更新。VPS 的 root 需要该仓库的 SSH 读取权限。
-应用设置和更新时会重启 sing-box，现有代理连接可能短暂中断。
+用「12」设置节点国旗。节点名取 SNI 的第一段，例如 🇺🇸 nature-vless 和 🇺🇸 nature-ss。
+应用代理设置和更新脚本时会重启 sing-box，现有代理连接可能短暂中断。
 """.strip())
                 input("按回车返回菜单 ")
+            elif choice == "12":
+                code = input("两位国家或地区代码 [例如 US，回车返回] ").strip()
+                if code:
+                    set_node_country(code)
             else:
                 print("请选择菜单中的编号。")
         except EOFError:
@@ -1237,10 +1266,13 @@ def main():
     install.add_argument("--domain", help="自己的子域名，作为节点、SNI 和证书名称")
     install.add_argument("--ipv4", help="VPS 公网 IPv4")
     install.add_argument("--email", help="Let's Encrypt 注册邮箱")
+    install.add_argument("--country", help="节点国旗的两位国家或地区代码，例如 US")
     install.add_argument("--vless-port", type=int, help="首次安装的 VLESS TCP 端口，默认 443")
     install.add_argument("--skip-bbr", action="store_true", help="跳过本次安装的 BBR 配置")
     install.add_argument("--update", action="store_true", help="更新现有安装并保留节点配置")
     commands.add_parser("links", help="显示已启用节点的链接")
+    country = commands.add_parser("country", help="设置节点国旗并输出链接")
+    country.add_argument("code", help="两位国家或地区代码，例如 US")
     commands.add_parser("status", help="显示服务和证书状态")
     commands.add_parser("check", help="检查站点和代理")
     commands.add_parser("renew", help="运行证书续期检查")
@@ -1255,6 +1287,8 @@ def main():
         install_node(args)
     elif args.command == "links":
         show_links(get_state())
+    elif args.command == "country":
+        set_node_country(args.code)
     elif args.command == "status":
         status(get_state())
     elif args.command == "update":

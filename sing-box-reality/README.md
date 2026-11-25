@@ -32,6 +32,7 @@ sudo bash "$MYPROXY_DIR/sing-box-reality/install.sh" --domain video.example.com 
 ```bash
 sudo sbm
 sudo sbm links
+sudo sbm restart
 sudo sbm check
 sudo sbm update
 ```
@@ -44,7 +45,7 @@ sudo sbm update
 - **Shadowsocks 限制的部署条件** 包括 Debian 的 `nftables` 软件包和支持 `SO_MARK` 的内核。已有 Shadowsocks 节点升级后会采用此默认设置，防火墙校验失败会回滚。规则由 sing-box 服务启动时加载到独立 nftables 表。如果另外的防火墙工具执行过全量规则刷新，运行 `sudo sbm check` 检查，并通过服务菜单重启以重新加载。 [nftables 文档](https://netfilter.org/projects/nftables/manpage.html) · [Linux SO_MARK](https://man7.org/linux/man-pages/man7/socket.7.html)
 - **禁止访问大陆** 默认开启，在主菜单 `10` 设置。规则检查 VLESS 或 Shadowsocks 代理会话的目标，匹配大陆域名或 IPv4/IPv6 地址时拒绝请求。对其余域名请求，sing-box 使用 VPS 的 DNS 解析后检查目标 IP。首次启用会下载并校验规则集。同一 UDP 会话内的多目标流量需要系统出站规则逐包约束。 [规则数据](https://github.com/MetaCubeX/meta-rules-dat/tree/12381b9cde2576c8b0bd43bb09af463ec7a75d12/geo)
 - **菜单状态** 每次显示主菜单时，`4` 和 `10` 都会显示当前开关状态。更新会保留已保存的选择，缺少设置时按开启处理。
-- **服务和证书** 可查看服务状态和日志，运行连通性检查，或触发一次续期检查。两个协议共用一个 sing-box 实例，应用变更时已有连接可能短暂中断。
+- **服务和证书** 可查看服务状态和日志，运行连通性检查，或触发一次续期检查。代理异常时，选择主菜单 `13` 或运行 `sudo sbm restart` 重启 sing-box。两个协议共用一个 sing-box 实例，重启期间已有代理连接会短暂中断。
 - **更新脚本** 选择主菜单 `8`，或直接运行 `sudo sbm update`。脚本会拉取 MyProxy 的 `main`，在固定的 `myproxy` 目录应用新版并自检。已是最新版本时会直接返回。配置、证书和启用状态随更新保留。旧命令 `sing-box-manage` 也可继续使用。
 - **说明** 选择主菜单 `11` 查看节点、检查、证书和更新的用法。
 - **卸载** 在菜单确认后移除本项目的节点配置、管理工具、站点和服务单元。系统软件包、证书和 VPS 级 BBR 设置保留。

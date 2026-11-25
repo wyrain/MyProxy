@@ -1152,6 +1152,14 @@ def cn_egress_menu(state):
     print(f"禁止访问大陆已{action}。")
 
 
+def restart_core():
+    with lock():
+        systemctl("restart", SERVICE, timeout=55)
+        if not is_active(SERVICE):
+            raise Error("sing-box 重启后未进入运行状态。运行 sudo sbm status 查看状态和日志。")
+    print("sing-box 已重启。")
+
+
 def service_menu():
     print("1. 启动 sing-box\n2. 停止 sing-box（暂停视频站公网 HTTPS）\n3. 重启 sing-box")
     choice = input("选择 [回车返回] ").strip()
@@ -1160,8 +1168,12 @@ def service_menu():
         return
     if choice not in actions:
         raise Error("请选择菜单中的编号。")
-    with lock():
-        systemctl(actions[choice], SERVICE, timeout=55)
+    action = actions[choice]
+    if action == "restart":
+        restart_core()
+    else:
+        with lock():
+            systemctl(action, SERVICE, timeout=55)
 
 
 def uninstall():
@@ -1202,6 +1214,7 @@ sing-box 管理
 10. 禁止访问大陆（{cn_egress}）
 11. 说明
 12. 设置节点国旗
+13. 重启代理内核
 0. 退出
 """)
         try:
@@ -1244,6 +1257,7 @@ sing-box 管理
 用「7」触发一次证书续期检查。请保持公网 TCP 80 可用于证书验证。
 用「8」从 MyProxy 私有仓库更新。VPS 的 root 需要该仓库的 SSH 读取权限。
 用「12」设置节点国旗。节点名取 SNI 的第一段，例如 🇺🇸 nature-vless 和 🇺🇸 nature-ss。
+用「13」或 sudo sbm restart 重启代理内核。重启期间代理连接会短暂中断。
 应用代理设置和更新脚本时会重启 sing-box，现有代理连接可能短暂中断。
 """.strip())
                 input("按回车返回菜单 ")
@@ -1251,6 +1265,8 @@ sing-box 管理
                 code = input("两位国家或地区代码 [例如 US，回车返回] ").strip()
                 if code:
                     set_node_country(code)
+            elif choice == "13":
+                restart_core()
             else:
                 print("请选择菜单中的编号。")
         except EOFError:
@@ -1274,6 +1290,7 @@ def main():
     country = commands.add_parser("country", help="设置节点国旗并输出链接")
     country.add_argument("code", help="两位国家或地区代码，例如 US")
     commands.add_parser("status", help="显示服务和证书状态")
+    commands.add_parser("restart", help="重启代理内核")
     commands.add_parser("check", help="检查站点和代理")
     commands.add_parser("renew", help="运行证书续期检查")
     commands.add_parser("update", help="从 MyProxy 私有仓库更新")
@@ -1291,6 +1308,8 @@ def main():
         set_node_country(args.code)
     elif args.command == "status":
         status(get_state())
+    elif args.command == "restart":
+        restart_core()
     elif args.command == "update":
         update_script()
     elif args.command in ("check", "renew"):

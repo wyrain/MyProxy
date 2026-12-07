@@ -44,6 +44,7 @@ sudo sbm update
 - **SS 禁止大陆访问** 默认开启，在「管理 Shadowsocks → 4」中设置。它按大陆 IPv4/IPv6 地址段过滤 Shadowsocks 端口的 TCP/UDP 入口，并以独立出站标记过滤该节点访问的目标地址。sing-box 同时拒绝命中大陆域名规则的代理会话。作为落地代理使用时，前置节点的出口地址须为非大陆 IP。
 - **Shadowsocks 限制的部署条件** 包括 Debian 的 `nftables` 软件包和支持 `SO_MARK` 的内核。已有 Shadowsocks 节点升级后会采用此默认设置，防火墙校验失败会回滚。规则由 sing-box 服务启动时加载到独立 nftables 表。如果另外的防火墙工具执行过全量规则刷新，运行 `sudo sbm check` 检查，并通过服务菜单重启以重新加载。 [nftables 文档](https://netfilter.org/projects/nftables/manpage.html) · [Linux SO_MARK](https://man7.org/linux/man-pages/man7/socket.7.html)
 - **禁止访问大陆** 默认开启，在主菜单 `10` 设置。规则检查 VLESS 或 Shadowsocks 代理会话的目标，匹配大陆域名或 IPv4/IPv6 地址时拒绝请求。对其余域名请求，sing-box 使用 VPS 的 DNS 解析后检查目标 IP。首次启用会下载并校验规则集。同一 UDP 会话内的多目标流量需要系统出站规则逐包约束。 [规则数据](https://github.com/MetaCubeX/meta-rules-dat/tree/12381b9cde2576c8b0bd43bb09af463ec7a75d12/geo)
+- **GeoIP 更新** VPS 每天按本地时间 04:00 从 MetaCubeX 的 `sing` 分支检查 `geoip-cn`，错过的任务会在定时器下次启动时补跑。菜单 `10` 或 Shadowsocks 大陆限制使用这份 IP 规则时才检查。`geosite-cn` 继续使用固定版本。规则内容变化时，脚本先校验，再应用到 sing-box 和已启用的 Shadowsocks 防火墙。代理运行中应用时会短暂重启，失败会恢复旧规则。立即检查可运行 `sudo sbm update-geoip`，用 `sudo journalctl -u sing-box-reality-geoip.service` 查看定时更新记录。 [上游规则集](https://github.com/MetaCubeX/meta-rules-dat#rule-set)
 - **菜单状态** 每次显示主菜单时，`4` 和 `10` 都会显示当前开关状态。更新会保留已保存的选择，缺少设置时按开启处理。
 - **服务和证书** 可查看服务状态和日志，运行连通性检查，或触发一次续期检查。代理异常时，选择主菜单 `13` 或运行 `sudo sbm restart` 重启 sing-box。两个协议共用一个 sing-box 实例，重启期间已有代理连接会短暂中断。
 - **更新脚本** 选择主菜单 `8`，或直接运行 `sudo sbm update`。脚本会拉取 MyProxy 的 `main`，在固定的 `myproxy` 目录应用新版并自检。已是最新版本时会直接返回。配置、证书和启用状态随更新保留。旧命令 `sing-box-manage` 也可继续使用。

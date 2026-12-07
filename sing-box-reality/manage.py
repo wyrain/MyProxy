@@ -40,6 +40,7 @@ CN_RULE_HASHES = {
     "geosite": "0e8a3bf62266fedd8b4dd7c11bb0bfb16ae34e86728b747179411e0dfbdcf1cb",
     "geoip": "ad50a548317f437035735ea9aa117ff5c54f51124d9565a14629c7c0a34db918",
 }
+GEOIP_UPDATE_URL = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs"
 FLOW = "xtls-rprx-vision"
 SS_METHOD = "chacha20-ietf-poly1305"
 SS_FIREWALL_TABLE = "sing_box_reality_ss"
@@ -49,6 +50,8 @@ NAME = "sing-box-reality"
 SERVICE = NAME + ".service"
 RENEW_SERVICE = NAME + "-renew.service"
 TIMER = NAME + "-renew.timer"
+GEOIP_SERVICE = NAME + "-geoip.service"
+GEOIP_TIMER = NAME + "-geoip.timer"
 APP = Path("/usr/local/lib") / NAME
 CORE = APP / "sing-box"
 ACME = APP / "acme.sh"
@@ -58,6 +61,7 @@ LAUNCHER = f'#!/bin/sh\nexec /usr/bin/python3 "{APP}/manage.py" "$@"\n'
 CONFIG = Path("/etc") / NAME / "config.json"
 DATA = Path("/var/lib") / NAME
 STATE = DATA / "state.json"
+GEOIP_DIGEST = DATA / "geoip-cn.sha256"
 SOURCE = DATA / "myproxy"
 SOURCE_URL = "git@github.com:wyrain/MyProxy.git"
 SOURCE_REVISION = DATA / "source-revision"
@@ -301,8 +305,9 @@ def download(url, digest, output):
         "--proto", "=https", "--proto-redir", "=https", "--output", output, url, timeout=240)
     with output.open("rb") as payload:
         actual = hashlib.file_digest(payload, "sha256").hexdigest()
-    if actual != digest:
+    if digest is not None and actual != digest:
         raise Error(f"下载校验失败，实际 SHA-256 为 {actual}。")
+    return actual
 
 
 def cn_rule_path(kind):
@@ -315,15 +320,22 @@ def ss_guard_port(state):
     return None
 
 
+def uses_cn_rules(state):
+    return state.get("block_cn_egress", True) or ss_guard_port(state) is not None
+
+
 def fetch_cn_rules(state):
-    if not state.get("block_cn_egress", True) and ss_guard_port(state) is None:
+    if not uses_cn_rules(state):
         return {}
     updates = {}
     with tempfile.TemporaryDirectory(prefix="region-rules-", dir=DATA) as staging:
         for kind, digest in CN_RULE_HASHES.items():
             target = cn_rule_path(kind)
-            if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest:
-                continue
+            if target.is_file():
+                actual = hashlib.sha256(target.read_bytes()).hexdigest()
+                if actual == digest or (kind == "geoip" and GEOIP_DIGEST.is_file()
+                                        and actual == GEOIP_DIGEST.read_text().strip()):
+                    continue
             candidate = Path(staging) / target.name
             print(f"正在获取 {target.name} 并校验 SHA-256。")
             download(f"{CN_RULE_SOURCE}/{kind}/cn.srs", digest, candidate)
@@ -561,7 +573,21 @@ table inet {SS_FIREWALL_TABLE} {{
 """
 
 
-def apply_ss_firewall(port, check_only=False):
+def geoip_prefixes(source):
+    with tempfile.TemporaryDirectory(prefix="ss-geoip-", dir=DATA) as staging:
+        decoded = Path(staging) / "geoip-cn.json"
+        run(CORE, "rule-set", "decompile", source, "-o", decoded)
+        rules = json.loads(decoded.read_text()).get("rules", [])
+        if not rules or any(set(rule) != {"ip_cidr"} or not rule["ip_cidr"] for rule in rules):
+            raise Error("大陆 GeoIP 规则必须包含有效的 IP 地址段。")
+        prefixes = [ipaddress.ip_network(cidr) for rule in rules for cidr in rule["ip_cidr"]]
+        if {prefix.version for prefix in prefixes} != {4, 6} or any(
+                prefix.prefixlen == 0 for prefix in prefixes):
+            raise Error("大陆 GeoIP 规则须包含 IPv4 和 IPv6，且不能匹配整个地址空间。")
+        return prefixes
+
+
+def apply_ss_firewall(port, check_only=False, geoip_path=None):
     nft = shutil.which("nft")
     if port is None:
         if nft and run(nft, "-t", "list", "table", "inet", SS_FIREWALL_TABLE,
@@ -570,11 +596,7 @@ def apply_ss_firewall(port, check_only=False):
         return
     if nft is None:
         raise Error("Shadowsocks 大陆限制需要 nft 命令。")
-    with tempfile.TemporaryDirectory(prefix="ss-geoip-", dir=DATA) as staging:
-        decoded = Path(staging) / "geoip-cn.json"
-        run(CORE, "rule-set", "decompile", cn_rule_path("geoip"), "-o", decoded)
-        rules = json.loads(decoded.read_text())["rules"]
-        prefixes = [ipaddress.ip_network(cidr) for rule in rules for cidr in rule["ip_cidr"]]
+    prefixes = geoip_prefixes(geoip_path or cn_rule_path("geoip"))
     uid = pwd.getpwnam(NAME).pw_uid
     command = [nft, "-c"] if check_only else [nft]
     run(*command, "-f", "-", input=render_ss_firewall(port, uid, prefixes), timeout=45)
@@ -630,6 +652,26 @@ OnCalendar=*-*-* 00,06,12,18:00:00
 RandomizedDelaySec=45min
 Persistent=true
 Unit={RENEW_SERVICE}
+
+[Install]
+WantedBy=timers.target
+""",
+        GEOIP_SERVICE: f"""[Unit]
+Description=Update mainland China GeoIP rules for sing-box
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 {APP}/manage.py update-geoip
+""",
+        GEOIP_TIMER: f"""[Unit]
+Description=Check mainland China GeoIP rules daily
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=true
+Unit={GEOIP_SERVICE}
 
 [Install]
 WantedBy=timers.target
@@ -900,7 +942,8 @@ def managed_files():
     return [
         CONFIG, WEB_CONF, CORE, ACME, APP / "manage.py", SHORT_ENTRY, ENTRY, SOURCE_REVISION,
         WEB / "site",
-        SYSTEMD / SERVICE, SYSTEMD / RENEW_SERVICE, SYSTEMD / TIMER, STATE,
+        SYSTEMD / SERVICE, SYSTEMD / RENEW_SERVICE, SYSTEMD / TIMER,
+        SYSTEMD / GEOIP_SERVICE, SYSTEMD / GEOIP_TIMER, STATE, GEOIP_DIGEST,
         *(cn_rule_path(kind) for kind in CN_RULE_HASHES),
     ]
 
@@ -946,7 +989,7 @@ def install_node(args):
         setup_dirs()
         cn_updates = fetch_cn_rules(state)
         revision = source_revision() if source == SOURCE / "sing-box-reality" else None
-        with deployment(managed_files(), ("nginx.service", SERVICE, TIMER)):
+        with deployment(managed_files(), ("nginx.service", SERVICE, TIMER, GEOIP_TIMER)):
             with tempfile.TemporaryDirectory(prefix="download-", dir=DATA) as staging:
                 install_runtime(source, Path(staging))
             install_units(state)
@@ -956,7 +999,7 @@ def install_node(args):
                 configure_bbr()
             activate(state, previous, change_web=True, cn_updates=cn_updates)
             systemctl("enable", "nginx.service", SERVICE)
-            systemctl("enable", "--now", TIMER)
+            systemctl("enable", "--now", TIMER, GEOIP_TIMER)
             if revision:
                 write_file(SOURCE_REVISION, revision + "\n")
             else:
@@ -967,6 +1010,44 @@ def install_node(args):
 
 def source_revision():
     return run("git", "-C", SOURCE, "rev-parse", "HEAD", capture=True).stdout.strip()
+
+
+def update_geoip():
+    with lock():
+        state = get_state()
+        if not uses_cn_rules(state):
+            print("当前未使用大陆规则，跳过 GeoIP 更新。")
+            return
+        target = cn_rule_path("geoip")
+        with tempfile.TemporaryDirectory(prefix="geoip-update-", dir=DATA) as staging:
+            candidate = Path(staging) / target.name
+            digest = download(GEOIP_UPDATE_URL, None, candidate)
+            data = candidate.read_bytes()
+            if target.is_file() and target.read_bytes() == data:
+                print("geoip-cn 内容未变。")
+                return
+            config = json.loads(CONFIG.read_text())
+            rule = next((rule for rule in config.get("route", {}).get("rule_set", [])
+                         if rule.get("tag") == "geoip-cn" and rule.get("path") == str(target)), None)
+            if rule is None:
+                raise Error("运行配置中找不到本项目的 geoip-cn 规则。")
+            rule["path"] = str(candidate)
+            staged_config = Path(staging) / "config.json"
+            write_json(staged_config, config)
+            run(CORE, "check", "-c", staged_config)
+            port = ss_guard_port(state)
+            if port is None:
+                geoip_prefixes(candidate)
+            else:
+                apply_ss_firewall(port, check_only=True, geoip_path=candidate)
+            active = is_active(SERVICE)
+            with deployment([target, GEOIP_DIGEST], (SERVICE,) if active else ()):
+                write_file(target, data, 0o644)
+                write_file(GEOIP_DIGEST, digest + "\n")
+                if active:
+                    systemctl("restart", SERVICE, timeout=55)
+                    health(state)
+        print(f"geoip-cn 已更新（SHA-256 {digest[:12]}）。")
 
 
 def update_script():
@@ -1182,9 +1263,9 @@ def uninstall():
     with lock():
         get_state()
         files = managed_files()
-        with deployment(files, ("nginx.service", SERVICE, TIMER)):
-            systemctl("disable", "--now", TIMER, SERVICE)
-            systemctl("stop", "--no-block", RENEW_SERVICE)
+        with deployment(files, ("nginx.service", SERVICE, TIMER, GEOIP_TIMER)):
+            systemctl("disable", "--now", TIMER, GEOIP_TIMER, SERVICE)
+            systemctl("stop", "--no-block", RENEW_SERVICE, GEOIP_SERVICE)
             apply_ss_firewall(None)
             WEB_CONF.unlink(missing_ok=True)
             reload_web()
@@ -1294,6 +1375,7 @@ def main():
     commands.add_parser("check", help="检查站点和代理")
     commands.add_parser("renew", help="运行证书续期检查")
     commands.add_parser("update", help="从 MyProxy 私有仓库更新")
+    commands.add_parser("update-geoip", help="立即检查并更新大陆 GeoIP 规则")
     commands.add_parser("queues", help=argparse.SUPPRESS)
     firewall = commands.add_parser("ss-firewall", help=argparse.SUPPRESS)
     firewall.add_argument("guard")
@@ -1312,6 +1394,8 @@ def main():
         restart_core()
     elif args.command == "update":
         update_script()
+    elif args.command == "update-geoip":
+        update_geoip()
     elif args.command in ("check", "renew"):
         with lock():
             action = health if args.command == "check" else renew_certificate

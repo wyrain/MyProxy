@@ -37,7 +37,6 @@ CN_RULE_SOURCE = (
     "12381b9cde2576c8b0bd43bb09af463ec7a75d12/geo"
 )
 CN_RULE_HASHES = {
-    "geosite": "0e8a3bf62266fedd8b4dd7c11bb0bfb16ae34e86728b747179411e0dfbdcf1cb",
     "geoip": "ad50a548317f437035735ea9aa117ff5c54f51124d9565a14629c7c0a34db918",
 }
 GEOIP_UPDATE_URL = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs"
@@ -62,6 +61,7 @@ CONFIG = Path("/etc") / NAME / "config.json"
 DATA = Path("/var/lib") / NAME
 STATE = DATA / "state.json"
 GEOIP_DIGEST = DATA / "geoip-cn.sha256"
+LEGACY_GEOSITE = APP / "geosite-cn.srs"
 SOURCE = DATA / "myproxy"
 SOURCE_URL = "git@github.com:wyrain/MyProxy.git"
 SOURCE_REVISION = DATA / "source-revision"
@@ -320,26 +320,22 @@ def ss_guard_port(state):
     return None
 
 
-def uses_cn_rules(state):
-    return state.get("block_cn_egress", True) or ss_guard_port(state) is not None
-
-
 def fetch_cn_rules(state):
-    if not uses_cn_rules(state):
+    if ss_guard_port(state) is None:
         return {}
     updates = {}
     with tempfile.TemporaryDirectory(prefix="region-rules-", dir=DATA) as staging:
-        for kind, digest in CN_RULE_HASHES.items():
-            target = cn_rule_path(kind)
-            if target.is_file():
-                actual = hashlib.sha256(target.read_bytes()).hexdigest()
-                if actual == digest or (kind == "geoip" and GEOIP_DIGEST.is_file()
-                                        and actual == GEOIP_DIGEST.read_text().strip()):
-                    continue
-            candidate = Path(staging) / target.name
-            print(f"正在获取 {target.name} 并校验 SHA-256。")
-            download(f"{CN_RULE_SOURCE}/{kind}/cn.srs", digest, candidate)
-            updates[target] = candidate.read_bytes()
+        target = cn_rule_path("geoip")
+        digest = CN_RULE_HASHES["geoip"]
+        if target.is_file():
+            actual = hashlib.sha256(target.read_bytes()).hexdigest()
+            if actual == digest or (GEOIP_DIGEST.is_file()
+                                    and actual == GEOIP_DIGEST.read_text().strip()):
+                return updates
+        candidate = Path(staging) / target.name
+        print(f"正在获取 {target.name} 并校验 SHA-256。")
+        download(f"{CN_RULE_SOURCE}/geoip/cn.srs", digest, candidate)
+        updates[target] = candidate.read_bytes()
     return updates
 
 
@@ -403,20 +399,14 @@ def core_config(state):
     config = {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds,
               "outbounds": [{"type": "direct", "tag": "direct"}]}
     guard_ss = ss_guard_port(state) is not None
-    block_all = state.get("block_cn_egress", True)
-    if block_all or guard_ss:
-        proxies = [inbound["tag"] for inbound in inbounds
-                   if block_all or inbound["tag"] == "shadowsocks"]
+    if guard_ss:
         config["dns"] = {"servers": [{"type": "local", "tag": "system-dns"}]}
         config["route"] = {
-            "rule_set": [
-                {"type": "local", "format": "binary", "tag": f"{kind}-cn", "path": str(cn_rule_path(kind))}
-                for kind in CN_RULE_HASHES
-            ],
+            "rule_set": [{"type": "local", "format": "binary", "tag": "geoip-cn",
+                          "path": str(cn_rule_path("geoip"))}],
             "rules": [
-                {"inbound": proxies, "rule_set": "geosite-cn", "action": "reject"},
-                {"inbound": proxies, "action": "resolve", "server": "system-dns"},
-                {"inbound": proxies, "rule_set": "geoip-cn", "action": "reject"},
+                {"inbound": ["shadowsocks"], "action": "resolve", "server": "system-dns"},
+                {"inbound": ["shadowsocks"], "rule_set": "geoip-cn", "action": "reject"},
             ],
         }
     if guard_ss:
@@ -941,6 +931,7 @@ def setup_dirs():
 def managed_files():
     return [
         CONFIG, WEB_CONF, CORE, ACME, APP / "manage.py", SHORT_ENTRY, ENTRY, SOURCE_REVISION,
+        LEGACY_GEOSITE,
         WEB / "site",
         SYSTEMD / SERVICE, SYSTEMD / RENEW_SERVICE, SYSTEMD / TIMER,
         SYSTEMD / GEOIP_SERVICE, SYSTEMD / GEOIP_TIMER, STATE, GEOIP_DIGEST,
@@ -970,13 +961,13 @@ def install_node(args):
                 "email": validate_email(args.email),
                 "port": validate_port(443 if args.vless_port is None else args.vless_port),
                 "ss_enabled": False, "ss_port": 8388, "ss_password": "",
-                "block_cn_egress": True,
                 "ss_non_cn_only": True,
             }
             if any(path.exists() or path.is_symlink() for path in (CONFIG, WEB_CONF, ENTRY, CORE, SYSTEMD / SERVICE)):
                 raise Error("检测到同名部署文件但缺少节点状态，请先检查现有安装。")
         if args.country is not None:
             state["country_code"] = normalize_country_code(args.country)
+        state.pop("block_cn_egress", None)
         if SHORT_ENTRY.is_symlink() or (SHORT_ENTRY.exists() and (
                 not SHORT_ENTRY.is_file() or SHORT_ENTRY.read_bytes() != LAUNCHER.encode())):
             raise Error(f"{SHORT_ENTRY} 已被其他程序占用。")
@@ -998,6 +989,7 @@ def install_node(args):
             if not args.skip_bbr:
                 configure_bbr()
             activate(state, previous, change_web=True, cn_updates=cn_updates)
+            remove_managed_path(LEGACY_GEOSITE)
             systemctl("enable", "nginx.service", SERVICE)
             systemctl("enable", "--now", TIMER, GEOIP_TIMER)
             if revision:
@@ -1015,8 +1007,8 @@ def source_revision():
 def update_geoip():
     with lock():
         state = get_state()
-        if not uses_cn_rules(state):
-            print("当前未使用大陆规则，跳过 GeoIP 更新。")
+        if ss_guard_port(state) is None:
+            print("当前未启用 Shadowsocks 大陆限制，跳过 GeoIP 更新。")
             return
         target = cn_rule_path("geoip")
         with tempfile.TemporaryDirectory(prefix="geoip-update-", dir=DATA) as staging:
@@ -1139,7 +1131,6 @@ def status(state):
     print(f"VLESS / REALITY SNI {domain}，TCP {port}")
     print(f"Shadowsocks TCP/UDP {state['ss_port']}" if state["ss_enabled"] else "Shadowsocks 已停用")
     print("SS 禁止大陆访问", "已启用" if state.get("ss_non_cn_only", True) else "已关闭")
-    print("禁止访问大陆", "已启用" if state.get("block_cn_egress", True) else "已关闭")
     sockets = [("TCP", 80), ("TCP", port), ("TCP", FALLBACK_PORT)]
     if state["ss_enabled"]:
         sockets += [("TCP", state["ss_port"]), ("UDP", state["ss_port"])]
@@ -1223,16 +1214,6 @@ def ss_menu(state):
         print("Shadowsocks 已停用。")
 
 
-def cn_egress_menu(state):
-    enabled = state.get("block_cn_egress", True)
-    action = "关闭" if enabled else "启用"
-    print(f"禁止访问大陆当前{'已启用' if enabled else '已关闭'}。")
-    if input(f"{action}后将重启 sing-box。输入 y {action} [回车返回] ").strip().lower() != "y":
-        return
-    change_state(state, {**state, "block_cn_egress": not enabled})
-    print(f"禁止访问大陆已{action}。")
-
-
 def restart_core():
     with lock():
         systemctl("restart", SERVICE, timeout=55)
@@ -1280,7 +1261,6 @@ def menu():
     while True:
         state = get_state()
         ss_restriction = "开" if state.get("ss_non_cn_only", True) else "关"
-        cn_egress = "开" if state.get("block_cn_egress", True) else "关"
         print(f"""
 sing-box 管理
 1. 状态、监听和最近日志
@@ -1292,10 +1272,9 @@ sing-box 管理
 7. 检查证书续期
 8. 更新脚本
 9. 卸载
-10. 禁止访问大陆（{cn_egress}）
-11. 说明
-12. 设置节点国旗
-13. 重启代理内核
+10. 说明
+11. 设置节点国旗
+12. 重启代理内核
 0. 退出
 """)
         try:
@@ -1326,27 +1305,24 @@ sing-box 管理
                 if uninstall():
                     return
             elif choice == "10":
-                cn_egress_menu(state)
-            elif choice == "11":
                 print("""
 使用说明
 
 用「1」查看服务、监听和日志，用「2」获取节点链接，用「6」检查视频站回落和代理连通性。
 用「3」修改 VLESS 的域名、SNI、端口或凭据。
 用「4」管理 Shadowsocks。其子菜单「禁止大陆访问」默认开启，限制 SS 的大陆来源和目标，需要 nftables。
-主菜单「10」的「禁止访问大陆」默认开启，限制 VLESS 和 Shadowsocks 代理连接的目标。
 用「7」触发一次证书续期检查。请保持公网 TCP 80 可用于证书验证。
 用「8」从 MyProxy 私有仓库更新。VPS 的 root 需要该仓库的 SSH 读取权限。
-用「12」设置节点国旗。节点名取 SNI 的第一段，例如 🇺🇸 nature-vless 和 🇺🇸 nature-ss。
-用「13」或 sudo sbm restart 重启代理内核。重启期间代理连接会短暂中断。
+用「11」设置节点国旗。节点名取 SNI 的第一段，例如 🇺🇸 nature-vless 和 🇺🇸 nature-ss。
+用「12」或 sudo sbm restart 重启代理内核。重启期间代理连接会短暂中断。
 应用代理设置和更新脚本时会重启 sing-box，现有代理连接可能短暂中断。
 """.strip())
                 input("按回车返回菜单 ")
-            elif choice == "12":
+            elif choice == "11":
                 code = input("两位国家或地区代码 [例如 US，回车返回] ").strip()
                 if code:
                     set_node_country(code)
-            elif choice == "13":
+            elif choice == "12":
                 restart_core()
             else:
                 print("请选择菜单中的编号。")

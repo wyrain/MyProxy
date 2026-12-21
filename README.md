@@ -49,12 +49,20 @@ sudo ssh -T git@github.com
 
 首次确认 GitHub 主机密钥时，请核对 GitHub 官方公布的指纹。仓库读取权限和 SSH 主机密钥属于 VPS 的基础安全配置，请不要把私钥提交到仓库。
 
+这里使用的是 `openssh-client`，作用是让 Git 通过 SSH 读取私有仓库和执行后续更新。它不是 SSH 服务端，脚本也不需要 VPS 运行 `sshd`。如果下面的命令已经能正常运行，可以跳过安装 `openssh-client`。
+
+```bash
+ssh -V
+```
+
 ## 首次安装
 
 把仓库检出到脚本约定的固定目录，再执行安装器。下面的 `US` 是节点所在国家或地区的两位代码，可按实际位置修改。
 
 ```bash
-sudo apt-get install -y git openssh-client
+sudo apt-get install -y git
+# 如果 ssh -V 不可用，再执行：
+# sudo apt-get install -y openssh-client
 
 MYPROXY_DIR=/var/lib/sing-box-reality/myproxy
 sudo install -d -m 700 "$(dirname "$MYPROXY_DIR")"

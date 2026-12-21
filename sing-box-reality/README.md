@@ -6,11 +6,13 @@
 
 1. 为自有子域名添加一条直接指向 VPS 公网 IPv4 的 A 记录。此版本使用纯 DNS 解析和 IPv4，请移除此子域名上的 AAAA 或 CNAME 记录并关闭 CDN 代理。
 2. 在云安全组和 VPS 防火墙开放公网 TCP 80、443。TCP 443 由 sing-box 独占。Nginx 在 TCP 80 提供 ACME 验证和 HTTPS 跳转，在回环地址 `127.0.0.1:8443` 提供视频站。现有 Caddy、Nginx 等服务已占用代理端口时，安装会显示监听进程并停止。
-3. 为 VPS 的 root 配置 MyProxy 仓库的只读 SSH Deploy Key。把公钥添加到 MyProxy 的 `Settings → Deploy keys`。用 `sudo ssh -T git@github.com` 首次连接时，对照 GitHub 公布的主机指纹进行确认。已经有 root 可用的仓库 SSH 凭据时，可直接使用。 [部署密钥](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys) · [GitHub 主机指纹](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
+3. 为 VPS 的 root 配置 MyProxy 仓库的只读 SSH Deploy Key。把公钥添加到 MyProxy 的 `Settings → Deploy keys`。用 `sudo ssh -T git@github.com` 首次连接时，对照 GitHub 公布的主机指纹进行确认。这里需要 `openssh-client`，不需要运行 SSH 服务端。已经有 root 可用的仓库 SSH 凭据和 `ssh -V` 可用时，不必重复安装。 [部署密钥](https://docs.github.com/en/authentication/connecting-with-ssh/managing-deploy-keys) · [GitHub 主机指纹](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
 4. 在 VPS 上将仓库检出到固定的 `myproxy` 目录，再安装。替换示例域名、IPv4、邮箱以及节点所在国家或地区的两位代码。
 
 ```bash
-sudo apt-get install -y git openssh-client
+sudo apt-get install -y git
+# 如果 ssh -V 不可用，再执行：
+# sudo apt-get install -y openssh-client
 MYPROXY_DIR=/var/lib/sing-box-reality/myproxy
 sudo install -d -m 700 "$(dirname "$MYPROXY_DIR")"
 sudo git clone --depth 1 --branch main git@github.com:wyrain/MyProxy.git "$MYPROXY_DIR"

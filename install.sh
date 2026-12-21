@@ -16,34 +16,24 @@ if [[ ${ID:-} != debian || ! ${VERSION_ID:-} =~ ^(12|13)$ ]] || [[ ! -d /run/sys
     exit 1
 fi
 
-SOURCE=/var/lib/sing-box-reality/myproxy
 ARCHIVE_URL=https://codeload.github.com/wyrain/MyProxy/tar.gz/refs/heads/main
 STAGING=$(mktemp -d)
-trap 'rm -rf "${STAGING}"' EXIT
+trap 'rm -rf -- "${STAGING}"' EXIT
 
 download() {
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 2 --output "$2" "$1"
+        curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --output "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$2" "$1"
+        wget --https-only -qO "$2" "$1"
     else
         apt-get update
         apt-get install -y --no-install-recommends ca-certificates curl
-        curl -fsSL --retry 2 --output "$2" "$1"
+        curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --output "$2" "$1"
     fi
 }
 
-download "${ARCHIVE_URL}" "${STAGING}/myproxy.tar.gz"
-mkdir "${STAGING}/extract"
-tar -xzf "${STAGING}/myproxy.tar.gz" -C "${STAGING}/extract"
-ROOT=$(find "${STAGING}/extract" -mindepth 1 -maxdepth 1 -type d -print -quit)
-if [[ -z ${ROOT} || ! -f ${ROOT}/sing-box-reality/install.sh ]]; then
-    echo '下载的 MyProxy 压缩包结构不正确。' >&2
-    exit 1
-fi
-install -d -m 700 "$(dirname "${SOURCE}")"
-mkdir -p "${SOURCE}"
-rm -rf "${SOURCE}/sing-box-reality"
-cp -a "${ROOT}/sing-box-reality" "${SOURCE}/sing-box-reality"
-
-exec bash "${SOURCE}/sing-box-reality/install.sh" "$@"
+ARCHIVE="${STAGING}/myproxy.tar.gz"
+download "${ARCHIVE_URL}" "${ARCHIVE}"
+tar -xzf "${ARCHIVE}" -C "${STAGING}" --no-same-owner --no-same-permissions -- MyProxy-main/sing-box-reality
+REVISION=$(sha256sum -- "${ARCHIVE}")
+MYPROXY_SOURCE_REVISION="${REVISION%% *}" bash "${STAGING}/MyProxy-main/sing-box-reality/install.sh" "$@"

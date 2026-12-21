@@ -61,7 +61,6 @@ DATA = Path("/var/lib") / NAME
 STATE = DATA / "state.json"
 GEOIP_DIGEST = DATA / "geoip-cn.sha256"
 LEGACY_GEOSITE = APP / "geosite-cn.srs"
-SOURCE = DATA / "myproxy"
 SOURCE_URL = "https://codeload.github.com/wyrain/MyProxy/tar.gz/refs/heads/main"
 SOURCE_REVISION = DATA / "source-revision"
 ACME_HOME = DATA / "acme"
@@ -911,6 +910,9 @@ def managed_files():
 
 def install_node(args):
     source = Path(__file__).resolve().parent
+    revision = os.environ.get("MYPROXY_SOURCE_REVISION", "")
+    if revision and not re.fullmatch(r"[0-9a-f]{64}", revision):
+        raise Error("安装包的 SHA-256 格式无效。")
     with lock():
         previous = get_state() if STATE.exists() else None
         if args.update and not previous:
@@ -949,7 +951,6 @@ def install_node(args):
         check_ports(state, previous)
         setup_dirs()
         cn_updates = fetch_cn_rules(state)
-        revision = None
         with deployment(managed_files(), ("nginx.service", SERVICE, TIMER, GEOIP_TIMER)):
             with tempfile.TemporaryDirectory(prefix="download-", dir=DATA) as staging:
                 install_runtime(source, Path(staging))
@@ -968,10 +969,6 @@ def install_node(args):
                 SOURCE_REVISION.unlink(missing_ok=True)
         print("部署成功。运行 sudo sbm 可管理节点。")
         show_links(state)
-
-
-def source_revision():
-    return SOURCE_REVISION.read_text().strip() if SOURCE_REVISION.is_file() else ""
 
 
 def update_geoip():
@@ -1003,25 +1000,18 @@ def update_geoip():
 def update_script():
     with lock("update.lock"):
         get_state()
-        if SOURCE.is_symlink():
-            raise Error(f"更新目录不能是符号链接。{SOURCE}")
-        SOURCE.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="src-", dir=DATA) as staging:
-            archive = Path(staging) / "myproxy.tar.gz"
+            staging = Path(staging)
+            archive = staging / "myproxy.tar.gz"
             revision = download(SOURCE_URL, None, archive)
             if SOURCE_REVISION.is_file() and SOURCE_REVISION.read_text().strip() == revision:
                 print(f"已是最新版本（{revision[:12]}）。")
                 return False
-            extracted = Path(staging) / "extracted"
-            extracted.mkdir()
-            with tarfile.open(archive) as package:
-                package.extractall(extracted, filter="data")
-            roots = [path for path in extracted.iterdir() if path.is_dir()]
-            if len(roots) != 1 or not (roots[0] / "sing-box-reality" / "install.sh").is_file():
-                raise Error("下载的 MyProxy 压缩包结构不正确。")
-            replace_directory(roots[0] / "sing-box-reality", SOURCE / "sing-box-reality")
-        run("bash", SOURCE / "sing-box-reality" / "install.sh", "--update", timeout=1200)
-        write_file(SOURCE_REVISION, revision + "\n")
+            package = "MyProxy-main/sing-box-reality"
+            run("tar", "-xzf", archive, "-C", staging, "--no-same-owner",
+                "--no-same-permissions", "--", package, timeout=120)
+            run("bash", staging / package / "install.sh", "--update", timeout=1200,
+                env={**os.environ, "MYPROXY_SOURCE_REVISION": revision})
         return True
 
 
@@ -1256,7 +1246,7 @@ sing-box 管理
 用「3」修改 VLESS 的域名、SNI、端口或凭据。
 用「4」管理 Shadowsocks。其子菜单「禁止大陆直连」默认开启，只限制大陆来源连接 SS 端口，需要 nftables。
 用「7」触发一次证书续期检查。请保持公网 TCP 80 可用于证书验证。
-用「8」从 MyProxy 私有仓库更新。VPS 的 root 需要该仓库的 SSH 读取权限。
+用「8」通过 HTTPS 下载 MyProxy 更新。
 用「11」设置节点国旗。节点名取 SNI 的第一段，例如 🇺🇸 nature-vless 和 🇺🇸 nature-ss。
 用「12」或 sudo sbm restart 重启代理内核。重启期间代理连接会短暂中断。
 应用代理设置和更新脚本时会重启 sing-box，现有代理连接可能短暂中断。
@@ -1294,7 +1284,7 @@ def main():
     commands.add_parser("restart", help="重启代理内核")
     commands.add_parser("check", help="检查站点和代理")
     commands.add_parser("renew", help="运行证书续期检查")
-    commands.add_parser("update", help="从 MyProxy 私有仓库更新")
+    commands.add_parser("update", help="通过 HTTPS 下载 MyProxy 更新")
     commands.add_parser("update-geoip", help="立即检查并更新大陆 GeoIP 规则")
     commands.add_parser("queues", help=argparse.SUPPRESS)
     firewall = commands.add_parser("ss-firewall", help=argparse.SUPPRESS)

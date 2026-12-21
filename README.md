@@ -16,8 +16,6 @@
 | 自动维护 | 自动检查证书，Shadowsocks 的 `geoip-cn` 规则每天更新 |
 | 管理命令 | 提供 `sbm` 菜单、链接查看、健康检查、重启和更新命令 |
 
-VLESS 连接不会被脚本按大陆域名或大陆 IP 拦截。这样可以减少 Google Play 等应用对特殊下载端点的兼容问题。Shadowsocks 的大陆限制仍然独立保留，适合用作落地节点时降低大陆直连风险。
-
 ## 运行环境
 
 - Debian 12 或 Debian 13
@@ -39,14 +37,15 @@ VLESS 连接不会被脚本按大陆域名或大陆 IP 拦截。这样可以减�
 
 ### 2. 使用公开仓库一键部署
 
-将 GitHub 仓库设为 public 后，脚本通过 HTTPS 下载代码，不需要 Git、Deploy Key、SSH agent 或 `openssh-client`。根目录脚本会把临时下载的 `sing-box-reality` 文件保存到 `/var/lib/sing-box-reality/myproxy`，然后直接执行安装器。
+安装和更新均从 GitHub 通过 HTTPS 获取公开压缩包。VPS 只需用 `curl` 或 `wget` 下载入口脚本，无需安装 Git、`openssh-client` 或配置仓库凭据。安装器在临时目录解压并运行，执行结束后清理下载文件。
 
 ## 首次安装
 
-下面的 `US` 是节点所在国家或地区的两位代码，可按实际位置修改。
+替换示例中的域名、公网 IPv4、邮箱和国家或地区代码，然后粘贴执行。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh | sudo bash -s -- \
+curl -fsSLo myproxy-install.sh https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh && \
+sudo bash ./myproxy-install.sh \
   --domain nature.example.com \
   --ipv4 VPS_PUBLIC_IPV4 \
   --email you@example.com \
@@ -56,7 +55,8 @@ curl -fsSL https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh | su
 如果系统没有 `curl`，可以使用 `wget`。
 
 ```bash
-wget -qO- https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh | sudo bash -s -- \
+wget -qO myproxy-install.sh https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh && \
+sudo bash ./myproxy-install.sh \
   --domain nature.example.com \
   --ipv4 VPS_PUBLIC_IPV4 \
   --email you@example.com \
@@ -154,14 +154,15 @@ sudo journalctl -u sing-box-reality-geoip.service
 sudo sbm update
 ```
 
-菜单 `8` 也会执行相同更新。脚本会从公开仓库下载 `main` 的压缩包，然后运行升级安装器。节点 UUID、REALITY 密钥、域名、证书、端口和协议启用状态会保留。
+菜单 `8` 也会执行相同更新。管理器会下载 `main` 的压缩包，内容有变化时运行升级安装器。节点 UUID、REALITY 密钥、域名、证书、端口和协议启用状态会保留。
 
 ### 旧版本首次升级
 
-旧版本可能还没有 `sbm` 和自动更新目录。执行根目录一键安装器的更新参数即可
+如果已装的是仍通过 Git 或 SSH 更新的旧版，执行一次下面的命令切换到 HTTPS 更新。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh | sudo bash -s -- --update
+curl -fsSLo myproxy-install.sh https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh && \
+sudo bash ./myproxy-install.sh --update
 ```
 
 升级成功后即可使用 `sudo sbm update`。
@@ -207,14 +208,6 @@ sudo sbm restart
 sudo sbm check
 ```
 
-### Google Play 或应用下载卡在等待
-
-当前版本的 VLESS 不会按大陆域名或 IP 拦截目标。检查手机端是否让 Google Play 商店、Google Play 服务和下载管理器都经过同一个 VLESS 节点，并查看代理客户端的连接日志。VPS 侧可以临时查看 sing-box 日志。
-
-```bash
-sudo journalctl -u sing-box-reality.service -f
-```
-
 ### Shadowsocks 自检失败
 
 检查 nftables 和 SS 规则表。
@@ -234,7 +227,6 @@ sudo sbm check
 
 ```text
 /var/lib/sing-box-reality/state.json       节点状态和凭据
-/var/lib/sing-box-reality/myproxy          自动下载的脚本目录
 /etc/sing-box-reality/config.json          sing-box 运行配置
 /usr/local/lib/sing-box-reality/           sing-box、acme.sh 和管理脚本
 /usr/local/bin/sbm                         管理命令入口
@@ -248,6 +240,7 @@ sudo sbm check
 ```text
 MyProxy/
 ├── README.md
+├── install.sh
 └── sing-box-reality/
     ├── install.sh
     ├── manage.py

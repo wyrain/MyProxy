@@ -43,7 +43,6 @@ GEOIP_UPDATE_URL = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/s
 FLOW = "xtls-rprx-vision"
 SS_METHOD = "chacha20-ietf-poly1305"
 SS_FIREWALL_TABLE = "sing_box_reality_ss"
-SS_EGRESS_MARK = 0x53530000
 FALLBACK_PORT = 8443
 NAME = "sing-box-reality"
 SERVICE = NAME + ".service"
@@ -398,28 +397,6 @@ def core_config(state):
         })
     config = {"log": {"level": "warn", "timestamp": True}, "inbounds": inbounds,
               "outbounds": [{"type": "direct", "tag": "direct"}]}
-    guard_ss = ss_guard_port(state) is not None
-    if guard_ss:
-        config["dns"] = {"servers": [{"type": "local", "tag": "system-dns"}]}
-        config["route"] = {
-            "rule_set": [{"type": "local", "format": "binary", "tag": "geoip-cn",
-                          "path": str(cn_rule_path("geoip"))}],
-            "rules": [
-                {"inbound": ["shadowsocks"], "action": "resolve", "server": "system-dns"},
-                {"inbound": ["shadowsocks"], "rule_set": "geoip-cn", "action": "reject"},
-            ],
-        }
-    if guard_ss:
-        config["outbounds"].append({
-            "type": "direct", "tag": "ss-direct", "routing_mark": SS_EGRESS_MARK,
-        })
-        config["route"]["rules"].insert(0, {
-            "inbound": "shadowsocks", "rule_set": "geoip-cn",
-            "rule_set_ip_cidr_match_source": True, "action": "reject",
-        })
-        config["route"]["rules"].append({
-            "inbound": "shadowsocks", "action": "route", "outbound": "ss-direct",
-        })
     return config
 
 
@@ -526,10 +503,10 @@ def renew_certificate(state):
 
 def require_ss_firewall(state):
     if ss_guard_port(state) is not None and shutil.which("nft") is None:
-        raise Error("Shadowsocks 大陆限制需要 nft 命令。请先安装 Debian 的 nftables 软件包。")
+        raise Error("Shadowsocks 大陆来源限制需要 nft 命令。请先安装 Debian 的 nftables 软件包。")
 
 
-def render_ss_firewall(port, uid, prefixes):
+def render_ss_firewall(port, prefixes):
     sets = []
     for version in (4, 6):
         family = ipaddress.IPv4Network if version == 4 else ipaddress.IPv6Network
@@ -553,11 +530,6 @@ table inet {SS_FIREWALL_TABLE} {{
         type filter hook input priority filter; policy accept;
         meta l4proto {{ tcp, udp }} th dport {port} ip saddr @cn4 counter drop
         meta l4proto {{ tcp, udp }} th dport {port} ip6 saddr @cn6 counter drop
-    }}
-    chain output {{
-        type filter hook output priority -175; policy accept;
-        meta skuid {uid} meta mark {SS_EGRESS_MARK:#x} ct direction original ip daddr @cn4 counter reject
-        meta skuid {uid} meta mark {SS_EGRESS_MARK:#x} ct direction original ip6 daddr @cn6 counter reject
     }}
 }}
 """
@@ -585,16 +557,15 @@ def apply_ss_firewall(port, check_only=False, geoip_path=None):
             run(nft, "delete", "table", "inet", SS_FIREWALL_TABLE)
         return
     if nft is None:
-        raise Error("Shadowsocks 大陆限制需要 nft 命令。")
+        raise Error("Shadowsocks 大陆来源限制需要 nft 命令。")
     prefixes = geoip_prefixes(geoip_path or cn_rule_path("geoip"))
-    uid = pwd.getpwnam(NAME).pw_uid
     command = [nft, "-c"] if check_only else [nft]
-    run(*command, "-f", "-", input=render_ss_firewall(port, uid, prefixes), timeout=45)
+    run(*command, "-f", "-", input=render_ss_firewall(port, prefixes), timeout=45)
 
 
 def core_service_unit(state):
     port = ss_guard_port(state)
-    caps = "CAP_NET_BIND_SERVICE" if port is None else "CAP_NET_BIND_SERVICE CAP_NET_RAW"
+    caps = "CAP_NET_BIND_SERVICE"
     firewall_arg = "clear" if port is None else str(port)
     return f"""[Unit]
 Description=sing-box VLESS REALITY and Shadowsocks
@@ -867,8 +838,7 @@ def check_udp(udp_port, echo):
 def health(state):
     if ss_guard_port(state) is not None:
         require_ss_firewall(state)
-        for chain in ("input", "output"):
-            run("nft", "list", "chain", "inet", SS_FIREWALL_TABLE, chain, capture=True)
+        run("nft", "list", "chain", "inet", SS_FIREWALL_TABLE, "input", capture=True)
     check_site(state)
     check_proxy(state, "vless")
     if state["ss_enabled"]:
@@ -1018,20 +988,8 @@ def update_geoip():
             if target.is_file() and target.read_bytes() == data:
                 print("geoip-cn 内容未变。")
                 return
-            config = json.loads(CONFIG.read_text())
-            rule = next((rule for rule in config.get("route", {}).get("rule_set", [])
-                         if rule.get("tag") == "geoip-cn" and rule.get("path") == str(target)), None)
-            if rule is None:
-                raise Error("运行配置中找不到本项目的 geoip-cn 规则。")
-            rule["path"] = str(candidate)
-            staged_config = Path(staging) / "config.json"
-            write_json(staged_config, config)
-            run(CORE, "check", "-c", staged_config)
             port = ss_guard_port(state)
-            if port is None:
-                geoip_prefixes(candidate)
-            else:
-                apply_ss_firewall(port, check_only=True, geoip_path=candidate)
+            apply_ss_firewall(port, check_only=True, geoip_path=candidate)
             active = is_active(SERVICE)
             with deployment([target, GEOIP_DIGEST], (SERVICE,) if active else ()):
                 write_file(target, data, 0o644)
@@ -1130,7 +1088,7 @@ def status(state):
     print(f"视频站 https://{authority}/")
     print(f"VLESS / REALITY SNI {domain}，TCP {port}")
     print(f"Shadowsocks TCP/UDP {state['ss_port']}" if state["ss_enabled"] else "Shadowsocks 已停用")
-    print("SS 禁止大陆访问", "已启用" if state.get("ss_non_cn_only", True) else "已关闭")
+    print("SS 禁止大陆直连", "已启用" if state.get("ss_non_cn_only", True) else "已关闭")
     sockets = [("TCP", 80), ("TCP", port), ("TCP", FALLBACK_PORT)]
     if state["ss_enabled"]:
         sockets += [("TCP", state["ss_port"]), ("UDP", state["ss_port"])]
@@ -1172,18 +1130,18 @@ def vless_menu(state):
 
 def ss_menu(state):
     enabled = state.get("ss_non_cn_only", True)
-    print(f"1. 启用或停用\n2. 修改端口\n3. 轮换密码\n4. 禁止大陆访问（{'开' if enabled else '关'}）")
+    print(f"1. 启用或停用\n2. 修改端口\n3. 轮换密码\n4. 禁止大陆直连（{'开' if enabled else '关'}）")
     selected = input("选择 [回车返回] ").strip()
     if not selected:
         return
     changed = state.copy()
     if selected == "4":
         action = "关闭" if enabled else "启用"
-        print("此设置同时限制 Shadowsocks 的大陆来源和目标。")
+        print("此设置只限制大陆来源连接 Shadowsocks 端口。")
         if input(f"{action}并重启 sing-box？输入 y 继续 [回车返回] ").strip().lower() != "y":
             return
         change_state(state, {**state, "ss_non_cn_only": not enabled})
-        print(f"SS 禁止大陆访问已{action}。")
+        print(f"SS 禁止大陆直连已{action}。")
         return
     if selected == "1":
         if state["ss_enabled"]:
@@ -1266,7 +1224,7 @@ sing-box 管理
 1. 状态、监听和最近日志
 2. 查看节点链接
 3. 管理 VLESS / REALITY
-4. 管理 Shadowsocks · SS 禁止大陆访问（{ss_restriction}）
+4. 管理 Shadowsocks · SS 禁止大陆直连（{ss_restriction}）
 5. 服务启停
 6. 检查回落及代理
 7. 检查证书续期
@@ -1310,7 +1268,7 @@ sing-box 管理
 
 用「1」查看服务、监听和日志，用「2」获取节点链接，用「6」检查视频站回落和代理连通性。
 用「3」修改 VLESS 的域名、SNI、端口或凭据。
-用「4」管理 Shadowsocks。其子菜单「禁止大陆访问」默认开启，限制 SS 的大陆来源和目标，需要 nftables。
+用「4」管理 Shadowsocks。其子菜单「禁止大陆直连」默认开启，只限制大陆来源连接 SS 端口，需要 nftables。
 用「7」触发一次证书续期检查。请保持公网 TCP 80 可用于证书验证。
 用「8」从 MyProxy 私有仓库更新。VPS 的 root 需要该仓库的 SSH 读取权限。
 用「11」设置节点国旗。节点名取 SNI 的第一段，例如 🇺🇸 nature-vless 和 🇺🇸 nature-ss。

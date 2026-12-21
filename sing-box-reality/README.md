@@ -41,8 +41,8 @@ sudo sbm update
 - **VLESS** 支持修改自有域名和 SNI、修改 TCP 端口、轮换 UUID、REALITY 密钥和 Short ID。切换域名前先配置新域名的 DNS。切换成功后使用输出的新链接。
 - **VLESS 端口** 默认为 443。改到其他端口后，代理和网站一起迁移，网站地址变为 `https://域名:新端口/`。在变更前放行新端口。端口 80 继续用于 ACME 和跳转。
 - **Shadowsocks** 默认关闭。开启时选择 TCP/UDP 端口，默认 8388，使用 `chacha20-ietf-poly1305`。在防火墙放行所选端口的 TCP 和 UDP。菜单提供 `ss://`、端口修改、密码轮换和停用。重新启用会复用已保存的密码。
-- **SS 禁止大陆访问** 默认开启，在「管理 Shadowsocks → 4」中设置。它按大陆 IPv4/IPv6 地址段过滤 Shadowsocks 端口的 TCP/UDP 入口，并按解析后的大陆 IPv4/IPv6 目标地址拒绝该节点访问。作为落地代理使用时，前置节点的出口地址须为非大陆 IP。
-- **Shadowsocks 限制的部署条件** 包括 Debian 的 `nftables` 软件包和支持 `SO_MARK` 的内核。已有 Shadowsocks 节点升级后会采用此默认设置，防火墙校验失败会回滚。规则由 sing-box 服务启动时加载到独立 nftables 表。如果另外的防火墙工具执行过全量规则刷新，运行 `sudo sbm check` 检查，并通过服务菜单重启以重新加载。 [nftables 文档](https://netfilter.org/projects/nftables/manpage.html) · [Linux SO_MARK](https://man7.org/linux/man-pages/man7/socket.7.html)
+- **SS 禁止大陆直连** 默认开启，在「管理 Shadowsocks → 4」中设置。它按大陆 IPv4/IPv6 地址段过滤 Shadowsocks 端口的 TCP/UDP 入口，只阻止大陆来源直接连接 SS 端口。作为落地代理使用时，前置节点的出口地址须为非大陆 IP。
+- **Shadowsocks 限制的部署条件** 包括 Debian 的 `nftables` 软件包。已有 Shadowsocks 节点升级后会采用此默认设置，防火墙校验失败会回滚。规则由 sing-box 服务启动时加载到独立 nftables 表。如果另外的防火墙工具执行过全量规则刷新，运行 `sudo sbm check` 检查，并通过服务菜单重启以重新加载。 [nftables 文档](https://netfilter.org/projects/nftables/manpage.html)
 - **GeoIP 更新** Shadowsocks 的大陆限制使用 `geoip-cn`。VPS 每天按本地时间 04:00 从 MetaCubeX 的 `sing` 分支检查，错过的任务会在定时器下次启动时补跑。规则内容变化时，脚本先校验，再应用到 sing-box 和 Shadowsocks 防火墙。代理运行中应用时会短暂重启，失败会恢复旧规则。立即检查可运行 `sudo sbm update-geoip`，用 `sudo journalctl -u sing-box-reality-geoip.service` 查看定时更新记录。 [上游规则集](https://github.com/MetaCubeX/meta-rules-dat#rule-set)
 - **菜单状态** 每次显示主菜单时，`4` 会显示 Shadowsocks 大陆限制的当前状态。更新会保留已保存的选择。
 - **服务和证书** 可查看服务状态和日志，运行连通性检查，或触发一次续期检查。代理异常时，选择主菜单 `12` 或运行 `sudo sbm restart` 重启 sing-box。两个协议共用一个 sing-box 实例，重启期间已有代理连接会短暂中断。

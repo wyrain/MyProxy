@@ -10,7 +10,7 @@
 | 自有 SNI | 使用自建域名作为节点地址、SNI 和 HTTPS 证书名称 |
 | 回落站点 | Nginx 提供公网 80 端口验证和 HTTPS 跳转，视频站运行在本机 `127.0.0.1:8443` |
 | Shadowsocks | 可选启用，使用 `chacha20-ietf-poly1305`，支持 TCP 和 UDP |
-| SS 大陆限制 | 默认禁止大陆来源连接 SS 端口，并限制 SS 主动访问大陆 IPv4/IPv6 地址 |
+| SS 大陆限制 | 默认禁止大陆来源直接连接 SS 端口 |
 | 证书管理 | 使用 acme.sh 申请和续期自有域名的 ECDSA 证书 |
 | 网络优化 | 首次部署尝试启用原版 BBR 和 FQ |
 | 自动维护 | 自动检查证书，Shadowsocks 的 `geoip-cn` 规则每天更新 |
@@ -118,7 +118,7 @@ sudo sbm update
 | `1` | 查看服务状态、监听端口、证书和最近日志 |
 | `2` | 输出 VLESS 和已启用 Shadowsocks 链接 |
 | `3` | 修改 VLESS 域名、SNI、端口或轮换凭据 |
-| `4` | 启用或停用 Shadowsocks，修改端口、密码和 SS 大陆限制 |
+| `4` | 启用或停用 Shadowsocks，修改端口、密码和 SS 大陆直连限制 |
 | `5` | 启动、停止或重启 sing-box 服务 |
 | `6` | 检查视频站回落和代理连通性 |
 | `7` | 手动检查证书续期 |
@@ -130,18 +130,17 @@ sudo sbm update
 
 ### Shadowsocks 默认限制
 
-Shadowsocks 默认关闭。启用后默认开启「禁止大陆访问」选项。
+Shadowsocks 默认关闭。启用后默认开启「禁止大陆直连」选项。
 
 - TCP 和 UDP 入口会拒绝大陆 IPv4/IPv6 来源
-- 代理主动访问大陆 IPv4/IPv6 目标时会被拒绝
-- 规则使用独立 nftables 表和 sing-box 出站标记
+- 规则使用独立 nftables 表过滤 SS 端口入口
 - 关闭 SS 大陆限制前，需要确认 VPS 用途和上游网络环境
 
-此限制只作用于 Shadowsocks。VLESS 不使用这套大陆来源和目标拦截。
+此限制只作用于 Shadowsocks 的入站连接。VLESS 和 Shadowsocks 的主动访问目标都不使用大陆目标拦截。
 
 ### GeoIP 规则更新
 
-Shadowsocks 的 `geoip-cn` 规则每天按 VPS 本地时间 04:00 检查更新，定时器错过后会在下次启动时补跑。更新内容会先下载、校验并通过 sing-box 配置检查，失败时继续保留旧规则。
+Shadowsocks 入口过滤使用的 `geoip-cn` 规则每天按 VPS 本地时间 04:00 检查更新，定时器错过后会在下次启动时补跑。更新内容会先下载、校验并通过 nftables 规则检查，失败时继续保留旧规则。
 
 手动检查规则
 

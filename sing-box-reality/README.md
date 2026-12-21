@@ -6,24 +6,19 @@
 
 1. 为自有子域名添加一条直接指向 VPS 公网 IPv4 的 A 记录。此版本使用纯 DNS 解析和 IPv4，请移除此子域名上的 AAAA 或 CNAME 记录并关闭 CDN 代理。
 2. 在云安全组和 VPS 防火墙开放公网 TCP 80、443。TCP 443 由 sing-box 独占。Nginx 在 TCP 80 提供 ACME 验证和 HTTPS 跳转，在回环地址 `127.0.0.1:8443` 提供视频站。现有 Caddy、Nginx 等服务已占用代理端口时，安装会显示监听进程并停止。
-3. 为 VPS 的 root 配置 MyProxy 仓库的只读 SSH Deploy Key。把公钥添加到 MyProxy 的 `Settings → Deploy keys`。用 `sudo ssh -T git@github.com` 首次连接时，对照 GitHub 公布的主机指纹进行确认。这里需要 `openssh-client`，不需要运行 SSH 服务端。已经有 root 可用的仓库 SSH 凭据和 `ssh -V` 可用时，不必重复安装。 [部署密钥](https://docs.github.com/en/authentication/connecting-with-ssh/managing-deploy-keys) · [GitHub 主机指纹](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
-4. 在 VPS 上将仓库检出到固定的 `myproxy` 目录，再安装。替换示例域名、IPv4、邮箱以及节点所在国家或地区的两位代码。
+3. 将 GitHub 仓库设为 public。根目录的 `install.sh` 使用 HTTPS 下载压缩包，不需要 Git、Deploy Key、SSH agent 或 `openssh-client`。
+4. 直接执行一键入口。替换示例域名、IPv4、邮箱以及节点所在国家或地区的两位代码。
 
 ```bash
-sudo apt-get install -y git
-# 如果 ssh -V 不可用，再执行：
-# sudo apt-get install -y openssh-client
-MYPROXY_DIR=/var/lib/sing-box-reality/myproxy
-sudo install -d -m 700 "$(dirname "$MYPROXY_DIR")"
-sudo git clone --depth 1 --branch main git@github.com:wyrain/MyProxy.git "$MYPROXY_DIR"
-sudo bash "$MYPROXY_DIR/sing-box-reality/install.sh" --domain video.example.com --ipv4 VPS_PUBLIC_IPV4 --email you@example.com --country US
+curl -fsSL https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh | sudo bash -s -- \
+  --domain video.example.com --ipv4 VPS_PUBLIC_IPV4 --email you@example.com --country US
 ```
 
 安装和更新时都会检查系统依赖，通过 APT 补装缺失的软件包。即使 Shadowsocks 尚未启用，也会预先安装 `nftables`，方便之后直接在菜单中启用。
 
 脚本会在视频站和 VLESS 自检通过后打印 `vless://` 链接。用支持 REALITY Vision 的客户端导入，并从 VPS 外部访问 `https://你的子域名/` 完成公网验证。脚本会复用同域名的节点凭据和有效证书，重复执行可用于恢复或更新部署。
 
-已安装旧版的 VPS，在完成第 3 步后，用第 4 步的命令检出新版，并将最后一行的首装参数换成 `--update`。这次升级会启用 `sbm` 和菜单更新功能，以后可直接在菜单里更新。也可以从本地上传的新版部署包中执行 `sudo bash ./install.sh --update` 完成这次升级。
+已安装旧版的 VPS，直接执行 `curl -fsSL https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh | sudo bash -s -- --update`。这次升级会启用 `sbm` 和菜单更新功能，以后可直接在菜单里更新。也可以从本地上传的新版部署包中执行 `sudo bash ./install.sh --update` 完成这次升级。
 
 ## 视频站
 
@@ -48,7 +43,7 @@ sudo sbm update
 - **GeoIP 更新** Shadowsocks 的大陆限制使用 `geoip-cn`。VPS 每天按本地时间 04:00 从 MetaCubeX 的 `sing` 分支检查，错过的任务会在定时器下次启动时补跑。规则内容变化时，脚本先校验，再应用到 sing-box 和 Shadowsocks 防火墙。代理运行中应用时会短暂重启，失败会恢复旧规则。立即检查可运行 `sudo sbm update-geoip`，用 `sudo journalctl -u sing-box-reality-geoip.service` 查看定时更新记录。 [上游规则集](https://github.com/MetaCubeX/meta-rules-dat#rule-set)
 - **菜单状态** 每次显示主菜单时，`4` 会显示 Shadowsocks 大陆限制的当前状态。更新会保留已保存的选择。
 - **服务和证书** 可查看服务状态和日志，运行连通性检查，或触发一次续期检查。代理异常时，选择主菜单 `12` 或运行 `sudo sbm restart` 重启 sing-box。两个协议共用一个 sing-box 实例，重启期间已有代理连接会短暂中断。
-- **更新脚本** 选择主菜单 `8`，或直接运行 `sudo sbm update`。脚本会拉取 MyProxy 的 `main`，在固定的 `myproxy` 目录应用新版并自检。已是最新版本时会直接返回。配置、证书和启用状态随更新保留。旧命令 `sing-box-manage` 也可继续使用。
+- **更新脚本** 选择主菜单 `8`，或直接运行 `sudo sbm update`。脚本会从公开仓库下载 MyProxy 的 `main` 压缩包，在固定的 `myproxy` 目录应用新版并自检。已是最新版本时会直接返回。配置、证书和启用状态随更新保留。旧命令 `sing-box-manage` 也可继续使用。
 - **说明** 选择主菜单 `10` 查看节点、检查、证书和更新的用法。
 - **卸载** 在菜单确认后移除本项目的节点配置、管理工具、站点和服务单元。系统软件包、证书和 VPS 级 BBR 设置保留。
 

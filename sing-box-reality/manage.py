@@ -62,7 +62,7 @@ STATE = DATA / "state.json"
 GEOIP_DIGEST = DATA / "geoip-cn.sha256"
 LEGACY_GEOSITE = APP / "geosite-cn.srs"
 SOURCE = DATA / "myproxy"
-SOURCE_URL = "git@github.com:wyrain/MyProxy.git"
+SOURCE_URL = "https://codeload.github.com/wyrain/MyProxy/tar.gz/refs/heads/main"
 SOURCE_REVISION = DATA / "source-revision"
 ACME_HOME = DATA / "acme"
 WEB = Path("/var/www") / NAME
@@ -872,8 +872,8 @@ def activate(state, previous, change_web, cn_updates):
 
 
 def install_packages():
-    packages = ("ca-certificates", "curl", "dnsutils", "git", "iproute2", "kmod", "nftables", "nginx",
-                "openssh-client", "openssl", "procps")
+    packages = ("ca-certificates", "curl", "dnsutils", "iproute2", "kmod", "nftables", "nginx",
+                "openssl", "procps")
     missing = []
     for name in packages:
         pkg = run("dpkg-query", "-W", "--showformat=${db:Status-Status}", name,
@@ -949,7 +949,7 @@ def install_node(args):
         check_ports(state, previous)
         setup_dirs()
         cn_updates = fetch_cn_rules(state)
-        revision = source_revision() if source == SOURCE / "sing-box-reality" else None
+        revision = None
         with deployment(managed_files(), ("nginx.service", SERVICE, TIMER, GEOIP_TIMER)):
             with tempfile.TemporaryDirectory(prefix="download-", dir=DATA) as staging:
                 install_runtime(source, Path(staging))
@@ -971,7 +971,7 @@ def install_node(args):
 
 
 def source_revision():
-    return run("git", "-C", SOURCE, "rev-parse", "HEAD", capture=True).stdout.strip()
+    return SOURCE_REVISION.read_text().strip() if SOURCE_REVISION.is_file() else ""
 
 
 def update_geoip():
@@ -1001,41 +1001,27 @@ def update_geoip():
 
 
 def update_script():
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0",
-           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"}
     with lock("update.lock"):
         get_state()
-        if not shutil.which("git") or not shutil.which("ssh"):
-            raise Error("请先安装 git 和 openssh-client。")
         if SOURCE.is_symlink():
             raise Error(f"更新目录不能是符号链接。{SOURCE}")
-        try:
-            if SOURCE.exists():
-                git = ("git", "-C", SOURCE)
-                if (not (SOURCE / ".git").is_dir()
-                        or run(*git, "remote", "get-url", "origin", capture=True).stdout.strip() != SOURCE_URL
-                        or run(*git, "branch", "--show-current", capture=True).stdout.strip() != "main"):
-                    raise Error(f"更新目录须检出 MyProxy 仓库的 main 分支。{SOURCE}")
-                if run(*git, "status", "--porcelain", capture=True).stdout.strip():
-                    raise Error(f"更新目录有本地修改，请先处理。{SOURCE}")
-                run(*git, "pull", "--ff-only", "--no-rebase", "origin", "main", env=env, timeout=300)
-                revision = source_revision()
-                fetched = run(*git, "rev-parse", "FETCH_HEAD", capture=True).stdout.strip()
-                if revision != fetched:
-                    raise Error(f"更新目录包含未发布的提交。{SOURCE}")
-            else:
-                with tempfile.TemporaryDirectory(prefix="src-", dir=DATA) as staging:
-                    checkout = Path(staging) / "myproxy"
-                    run("git", "clone", "--depth", "1", "--branch", "main", SOURCE_URL, checkout,
-                        env=env, timeout=300)
-                    checkout.rename(SOURCE)
-                revision = source_revision()
-        except subprocess.CalledProcessError as exc:
-            raise Error("无法同步 MyProxy。请检查 GitHub 连接、主机密钥和 root 的仓库读取权限。") from exc
-        if SOURCE_REVISION.is_file() and SOURCE_REVISION.read_text().strip() == revision:
-            print(f"已是最新版本（{revision[:8]}）。")
-            return False
+        SOURCE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="src-", dir=DATA) as staging:
+            archive = Path(staging) / "myproxy.tar.gz"
+            revision = download(SOURCE_URL, None, archive)
+            if SOURCE_REVISION.is_file() and SOURCE_REVISION.read_text().strip() == revision:
+                print(f"已是最新版本（{revision[:12]}）。")
+                return False
+            extracted = Path(staging) / "extracted"
+            extracted.mkdir()
+            with tarfile.open(archive) as package:
+                package.extractall(extracted, filter="data")
+            roots = [path for path in extracted.iterdir() if path.is_dir()]
+            if len(roots) != 1 or not (roots[0] / "sing-box-reality" / "install.sh").is_file():
+                raise Error("下载的 MyProxy 压缩包结构不正确。")
+            replace_directory(roots[0] / "sing-box-reality", SOURCE / "sing-box-reality")
         run("bash", SOURCE / "sing-box-reality" / "install.sh", "--update", timeout=1200)
+        write_file(SOURCE_REVISION, revision + "\n")
         return True
 
 

@@ -27,7 +27,7 @@ VLESS 连接不会被脚本按大陆域名或大陆 IP 拦截。这样可以减�
 - 一个直接解析到 VPS 公网 IPv4 的自有子域名
 - 云安全组和主机防火墙允许 TCP 80、443
 
-脚本会在首次运行时通过 APT 安装缺少的软件包，包括 Nginx、Git、OpenSSH 客户端、`nftables`、OpenSSL、DNS 工具和网络工具。
+脚本会在首次运行时通过 APT 安装缺少的软件包，包括 Nginx、`nftables`、OpenSSL、DNS 工具和网络工具。
 
 ## 部署前准备
 
@@ -37,39 +37,26 @@ VLESS 连接不会被脚本按大陆域名或大陆 IP 拦截。这样可以减�
 
 将它的 A 记录直接指向 VPS 公网 IPv4，并移除 AAAA、CNAME 等冲突记录。不要开启 CDN 代理。TCP 443 由 sing-box 使用，TCP 80 由 Nginx 用于 ACME 验证和跳转。
 
-### 2. 配置仓库读取权限
+### 2. 使用公开仓库一键部署
 
-安装器需要从私有仓库读取脚本。推荐给 VPS 的 root 配置一个只读 SSH Deploy Key。
-
-在 GitHub 仓库的 `Settings → Deploy keys` 添加 VPS 公钥，然后在 VPS 上确认 SSH 连接。
-
-```bash
-sudo ssh -T git@github.com
-```
-
-首次确认 GitHub 主机密钥时，请核对 GitHub 官方公布的指纹。仓库读取权限和 SSH 主机密钥属于 VPS 的基础安全配置，请不要把私钥提交到仓库。
-
-这里使用的是 `openssh-client`，作用是让 Git 通过 SSH 读取私有仓库和执行后续更新。它不是 SSH 服务端，脚本也不需要 VPS 运行 `sshd`。如果下面的命令已经能正常运行，可以跳过安装 `openssh-client`。
-
-```bash
-ssh -V
-```
+将 GitHub 仓库设为 public 后，脚本通过 HTTPS 下载代码，不需要 Git、Deploy Key、SSH agent 或 `openssh-client`。根目录脚本会把临时下载的 `sing-box-reality` 文件保存到 `/var/lib/sing-box-reality/myproxy`，然后直接执行安装器。
 
 ## 首次安装
 
-把仓库检出到脚本约定的固定目录，再执行安装器。下面的 `US` 是节点所在国家或地区的两位代码，可按实际位置修改。
+下面的 `US` 是节点所在国家或地区的两位代码，可按实际位置修改。
 
 ```bash
-sudo apt-get install -y git
-# 如果 ssh -V 不可用，再执行：
-# sudo apt-get install -y openssh-client
+curl -fsSL https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh | sudo bash -s -- \
+  --domain nature.example.com \
+  --ipv4 VPS_PUBLIC_IPV4 \
+  --email you@example.com \
+  --country US
+```
 
-MYPROXY_DIR=/var/lib/sing-box-reality/myproxy
-sudo install -d -m 700 "$(dirname "$MYPROXY_DIR")"
-sudo git clone --depth 1 --branch main \
-  git@github.com:wyrain/MyProxy.git "$MYPROXY_DIR"
+如果系统没有 `curl`，可以使用 `wget`。
 
-sudo bash "$MYPROXY_DIR/sing-box-reality/install.sh" \
+```bash
+wget -qO- https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh | sudo bash -s -- \
   --domain nature.example.com \
   --ipv4 VPS_PUBLIC_IPV4 \
   --email you@example.com \
@@ -130,7 +117,7 @@ sudo sbm update
 | `5` | 启动、停止或重启 sing-box 服务 |
 | `6` | 检查视频站回落和代理连通性 |
 | `7` | 手动检查证书续期 |
-| `8` | 从私有仓库更新脚本 |
+| `8` | 从公开仓库更新脚本 |
 | `9` | 卸载本项目的节点和服务 |
 | `10` | 查看说明 |
 | `11` | 设置节点国旗 |
@@ -167,14 +154,14 @@ sudo journalctl -u sing-box-reality-geoip.service
 sudo sbm update
 ```
 
-菜单 `8` 也会执行相同更新。脚本会拉取仓库 `main`，检查工作区是否干净，然后运行升级安装器。节点 UUID、REALITY 密钥、域名、证书、端口和协议启用状态会保留。
+菜单 `8` 也会执行相同更新。脚本会从公开仓库下载 `main` 的压缩包，然后运行升级安装器。节点 UUID、REALITY 密钥、域名、证书、端口和协议启用状态会保留。
 
 ### 旧版本首次升级
 
-旧版本可能还没有 `sbm` 和自动更新目录。先按「部署前准备」配置仓库 SSH 权限，再把新版仓库检出到固定目录，最后执行
+旧版本可能还没有 `sbm` 和自动更新目录。执行根目录一键安装器的更新参数即可
 
 ```bash
-sudo bash /var/lib/sing-box-reality/myproxy/sing-box-reality/install.sh --update
+curl -fsSL https://raw.githubusercontent.com/wyrain/MyProxy/main/install.sh | sudo bash -s -- --update
 ```
 
 升级成功后即可使用 `sudo sbm update`。
@@ -247,7 +234,7 @@ sudo sbm check
 
 ```text
 /var/lib/sing-box-reality/state.json       节点状态和凭据
-/var/lib/sing-box-reality/myproxy          私有仓库检出目录
+/var/lib/sing-box-reality/myproxy          自动下载的脚本目录
 /etc/sing-box-reality/config.json          sing-box 运行配置
 /usr/local/lib/sing-box-reality/           sing-box、acme.sh 和管理脚本
 /usr/local/bin/sbm                         管理命令入口

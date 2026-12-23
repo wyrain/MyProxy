@@ -88,11 +88,11 @@ def systemctl(*args, **kwargs):
 
 
 def is_active(unit):
-    return systemctl("is-active", "--quiet", unit, check=False).returncode == 0
+    return systemctl("is-active", "--quiet", unit, check=False, capture=True).returncode == 0
 
 
 def is_enabled(unit):
-    return systemctl("is-enabled", "--quiet", unit, check=False).returncode == 0
+    return systemctl("is-enabled", "--quiet", unit, check=False, capture=True).returncode == 0
 
 
 def write_file(path, data, mode=0o600, gid=0):
@@ -163,21 +163,17 @@ def rollback_services(saved_services):
         try:
             if enabled:
                 systemctl("enable", unit)
-            elif is_enabled(unit):
-                systemctl("disable", unit)
             if active:
                 action = "reload-or-restart" if unit == "nginx.service" else "restart"
                 systemctl(action, unit)
-            else:
-                systemctl("stop", unit, check=False, capture=True)
-        except subprocess.SubprocessError:
+        except (OSError, subprocess.SubprocessError):
             failures.append(unit)
     if failures:
         raise Error("无法恢复服务 " + "，".join(failures))
 
 
 @contextmanager
-def deployment(files, units):
+def deployment(files, units, *, first_install=False):
     saved_files = {}
     saved_services = [(unit, is_active(unit), is_enabled(unit)) for unit in units]
     with tempfile.TemporaryDirectory(prefix="restore-", dir=DATA) as staging:
@@ -197,12 +193,18 @@ def deployment(files, units):
             yield
         except BaseException:
             failed = []
-            for unit, was_active, _ in saved_services:
-                if not was_active or unit == SERVICE:
-                    try:
-                        systemctl("stop", unit, check=False, capture=True)
-                    except (OSError, subprocess.SubprocessError):
-                        failed.append(f"停止 {unit}")
+            for unit, was_active, was_enabled in reversed(saved_services):
+                try:
+                    load_state = systemctl("show", "-p", "LoadState", "--value", unit,
+                                           check=False, capture=True).stdout.strip()
+                    if load_state == "not-found":
+                        continue
+                    if not was_active or unit == SERVICE:
+                        systemctl("stop", unit, capture=True)
+                    if not was_enabled and is_enabled(unit):
+                        systemctl("disable", unit, capture=True)
+                except (OSError, subprocess.SubprocessError):
+                    failed.append(f"停止或取消启用 {unit}")
             for path, saved in saved_files.items():
                 try:
                     if saved is None:
@@ -222,7 +224,10 @@ def deployment(files, units):
             if failed:
                 print("以下回滚步骤失败，需检查服务状态。 " + "，".join(failed), file=sys.stderr)
             else:
-                print("已恢复变更前的配置。", file=sys.stderr)
+                print("已恢复原有配置及服务状态，并清理本次新增的受管文件。", file=sys.stderr)
+            if first_install:
+                print("本次已安装的系统软件包、已签发的证书和 ACME 数据，以及已应用的 BBR/FQ 设置会保留。",
+                      file=sys.stderr)
             raise
 
 
@@ -282,7 +287,12 @@ def require_port(protocol, port, owner=None, pid=None):
     if pid:
         rows = [row for row in rows if f"pid={pid}," not in row]
     if rows:
-        raise Error(f"{protocol} {port} 已被占用。请先调整现有服务或选用其他端口。\n" + "\n".join(rows))
+        hint = "请先调整现有服务或选用其他端口。"
+        if protocol == "TCP" and any('("nginx",' in row for row in rows):
+            hint += (f"\n运行 sudo nginx -T 查看已加载的配置文件，查找监听 TCP {port} 的 listen 指令。"
+                     "\n调整相关站点后用 sudo nginx -t 校验，再重载 Nginx。"
+                     "请为 MyProxy 保留 Nginx 在 TCP 80 上的 ACME HTTP-01 验证。")
+        raise Error(f"{protocol} {port} 已被占用。{hint}\n" + "\n".join(rows))
 
 
 def check_ports(state, previous):
@@ -706,17 +716,24 @@ def apply_interface_queues():
                 print(f"{dev} {' '.join(target)} 无法应用 FQ。{result.stderr.strip()}")
 
 
-def curl_local(domain, port, path="/", *options):
-    return run(
-        "curl", "-q", "--silent", "--show-error", "--fail", "--max-time", "8",
-        "--resolve", f"{domain}:{port}:127.0.0.1", *options, f"https://{domain}:{port}{path}",
-        capture=True
-    ).stdout
+def curl_local(domain, port, path="/", *options, attempts=1):
+    url = f"https://{domain}:{port}{path}"
+    for attempt in range(1, attempts + 1):
+        result = run(
+            "curl", "-q", "--silent", "--show-error", "--fail", "--max-time", "8",
+            "--resolve", f"{domain}:{port}:127.0.0.1", *options, url, capture=True, check=False
+        )
+        if result.returncode == 0:
+            return result.stdout
+        if result.returncode != 7 or attempt == attempts:
+            raise Error(f"HTTPS 自检失败（{url}，curl 退出码 {result.returncode}）。{result.stderr.strip()}")
+        time.sleep(1)
 
 
-def check_site(state):
+def check_site(state, *, startup=False):
     domain, port = state["domain"], state["port"]
-    output = curl_local(domain, port, "/", "--noproxy", "*", "--tlsv1.3", "--http2")
+    output = curl_local(domain, port, "/", "--noproxy", "*", "--tlsv1.3", "--http2",
+                        attempts=8 if startup else 1)
     if MARKER not in output:
         raise Error("通过 VLESS 入口打开的 HTTPS 页面不是部署的视频站。")
     result = curl_local(
@@ -834,11 +851,11 @@ def check_udp(udp_port, echo):
         responder.join()
 
 
-def health(state):
+def health(state, *, startup=False):
     if ss_guard_port(state) is not None:
         require_ss_firewall(state)
         run("nft", "list", "chain", "inet", SS_FIREWALL_TABLE, "input", capture=True)
-    check_site(state)
+    check_site(state, startup=startup)
     check_proxy(state, "vless")
     if state["ss_enabled"]:
         check_proxy(state, "shadowsocks")
@@ -866,7 +883,7 @@ def activate(state, previous, change_web, cn_updates):
             reload_web()
         write_file(CONFIG, candidate.read_bytes(), 0o640, gid)
         systemctl("restart", SERVICE, timeout=55)
-        health(state)
+        health(state, startup=True)
         write_json(STATE, state)
 
 
@@ -951,7 +968,8 @@ def install_node(args):
         check_ports(state, previous)
         setup_dirs()
         cn_updates = fetch_cn_rules(state)
-        with deployment(managed_files(), ("nginx.service", SERVICE, TIMER, GEOIP_TIMER)):
+        with deployment(managed_files(), ("nginx.service", SERVICE, TIMER, GEOIP_TIMER),
+                        first_install=previous is None):
             with tempfile.TemporaryDirectory(prefix="download-", dir=DATA) as staging:
                 install_runtime(source, Path(staging))
             install_units(state)
@@ -993,7 +1011,7 @@ def update_geoip():
                 write_file(GEOIP_DIGEST, digest + "\n")
                 if active:
                     systemctl("restart", SERVICE, timeout=55)
-                    health(state)
+                    health(state, startup=True)
         print(f"geoip-cn 已更新（SHA-256 {digest[:12]}）。")
 
 
